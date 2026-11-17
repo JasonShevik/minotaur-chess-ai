@@ -1352,6 +1352,163 @@ def test_dehb_search_space_samples_build():
         assert torch.isfinite(model.losses(make_batch(cfg, FENS[:2]), rng=torch.Generator().manual_seed(0)).total)
 
 
+def test_neighbourhood_head_counts_the_pieces_near_a_square():
+    """
+    The neighbourhood head (given z, a square and a number of hops: how many of each piece stand that near?). Hops
+    are the chess graph's, or one piece's edges'; its answers are counted from the board, within k hops or at
+    exactly k; and it is asked about the position's own z, the predicted next z and the predicted whole z the way
+    the other z heads are: it learns from real positions and is held fixed while it judges a prediction.
+    """
+    # how far apart two squares are
+    every, pairs = lje.hop_distances("all"), lje.move_pairs()
+    assert int(every.max()) == 2 and int((every == 1).sum()) == 1792 and bool((every[pairs[:, 0], pairs[:, 1]] == 1).all())
+    assert torch.equal(every, every.t()) and int(every.diagonal().abs().sum()) == 0
+    king, knight, bishop = (lje.hop_distances(graph) for graph in ("king", "knight", "bishop"))
+    assert all(int(king[a, b]) == chess.square_distance(a, b) for a in chess.SQUARES for b in chess.SQUARES)
+    assert int(knight[chess.A1, chess.B3]) == 1 and int(knight[chess.A1, chess.H8]) == 6 and int(knight.max()) == 6
+    assert [int(bishop[chess.A1, b]) for b in (chess.H8, chess.A3, chess.A2)] == [1, 2, -1], "never the other colour"
+
+    # the answers, against a count made square by square with python-chess
+    kw = dict(transformer_layers=0, readout="mean", move_encoding="rank_file", orientation_edges=True,
+              near_hidden=48, near_dim=16, decode_hidden=48, zlegal_hidden=48, zlegal_dim=24, zpred_hidden=64)
+    B = len(FENS)
+    for graph, hops, exact in (("all", 2, False), ("all", 2, True), ("king", 3, False), ("king", 3, True),
+                               ("knight", 2, True)):
+        cfg = small_config("squares", near_weight=1.0, near_graph=graph, near_max_hops=hops, near_exact=exact, **kw)
+        head = lje.ZNearHead(cfg)
+        counts = head.counts(make_batch(cfg).full)
+        assert counts.shape == (B, hops * 64, lje.NEAR_COUNTS) and head.num_queries == hops * 64
+        distance = lje.hop_distances(graph).tolist()
+        for i, fen in enumerate(FENS):
+            board = chess.Board(fen, chess960=True)
+            orient = (lambda sq: sq) if board.turn == chess.WHITE else (lambda sq: sq ^ 56)
+            stands = [(orient(sq), piece.piece_type - 1 + (0 if piece.color == board.turn else 6))
+                      for sq, piece in board.piece_map().items()]
+            for k in range(1, hops + 1):
+                for square in range(64):
+                    expected = [0] * lje.NEAR_COUNTS
+                    for at, which in stands:
+                        d = distance[square][at]
+                        expected[which] += (d == k) if exact else (1 <= d <= k)
+                    assert counts[i, (k - 1) * 64 + square].tolist() == expected, (graph, exact, fen, k, square)
+    # within k hops is the rings up to k added up (the same thing at 1 hop), and never the square itself
+    seven = dict(near_weight=1.0, near_graph="king", near_max_hops=7, **kw)
+    batch = make_batch(small_config("squares", **kw))
+    within = lje.ZNearHead(small_config("squares", **seven)).counts(batch.full).view(B, 7, 64, -1)
+    rings = lje.ZNearHead(small_config("squares", near_exact=True, **seven)).counts(batch.full).view(B, 7, 64, -1)
+    assert torch.equal(within, rings.cumsum(1)) and torch.equal(within[:, 0], rings[:, 0])
+    classes = lje.square_classes(batch.full)
+    occupied = ((classes >= 1) & (classes <= 12)).float()
+    assert torch.equal(within[:, 6].sum(-1), lje.piece_counts(batch.full).sum(-1, keepdim=True) - occupied), \
+        "seven king moves reach the whole board: every piece but the square's own"
+
+    # the head itself, and its scores
+    cfg = small_config("squares", near_weight=1.0, near_graph="king", near_max_hops=3, **kw)
+    head = lje.ZNearHead(cfg)
+    assert not [k for k in head.state_dict() if k in ("parts", "near")], "the questions are not weights"
+    z = torch.randn(3, cfg.z_dim)
+    assert head(z).shape == (3, 3 * 64, lje.NEAR_COUNTS) and torch.allclose(head(z), head(2.5 * z + 1.0), atol=1e-4), \
+        "it reads z normalized"
+    assert torch.equal(lje.held_fixed(head, z), head(z))
+    loss, scores = lje.near_scores(torch.tensor([[[1.2, 0.3], [0.4, 0.0]]]), torch.tensor([[[1.0, 0.0], [2.0, 0.0]]]))
+    assert abs(float(loss) - (0.02 + 0.045 + 1.1) / 4) < 1e-6, "averaged over every count"
+    assert scores == {"exact": 0.5, "error": scores["error"]} and abs(scores["error"] - 0.525) < 1e-6
+    answers, said = torch.zeros(2, 2 * 64, lje.NEAR_COUNTS), torch.zeros(2, 2 * 64, lje.NEAR_COUNTS)
+    said[:, 64:96, 3] = 1.0                                              # half of the 2-hop questions wrong
+    _, scores = lje.near_scores(said, answers, max_hops=2)
+    assert (scores["exact"], scores["exact_h1"], scores["exact_h2"]) == (0.75, 1.0, 0.5)
+
+    # asked about the three z
+    rnd = random.Random(2)
+    plain_cfg = small_config("squares", **kw)
+    batch = ld.collate_jepa([ld.build_sample(f, rnd, plain_cfg.mask_config(), rollout_steps=2) for f in FENS])
+    weights = [1.0, 0.5]
+
+    def build(seed=0, **weights_kw):
+        torch.manual_seed(seed)
+        return lje.LabyrinthJEPA(small_config("squares", near_graph="king", near_max_hops=3, **kw, **weights_kw))
+
+    def reached(term, *parts):
+        """Which of the parts a loss term's gradient reaches."""
+        out = []
+        for part in parts:
+            params = [p for p in part.parameters() if p.requires_grad]
+            grads = torch.autograd.grad(term, params, retain_graph=True, allow_unused=True)
+            out.append(any(g is not None and float(g.abs().sum()) > 0 for g in grads))
+        return out
+
+    def losses(model, b=batch, w=weights):
+        return model.losses(b, rng=torch.Generator().manual_seed(0), rollout_weights=w)
+
+    ended = ld.collate_jepa([ld.build_sample("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", random.Random(i), plain_cfg.mask_config())
+                             for i in range(2)])                         # stalemate: no next position
+    base, control = build(), build(zpred_weight=1.0)
+    assert base.near_head is None and "near_head_params" in lje.describe(plain_cfg)
+    assert build(near_masked_weight=1.0).full_predictor is not None, "the whole-board predictor is built for it"
+    for name, weights_kw, without, predictor_name in (
+            ("near_next", dict(near_next_weight=1.0), base, "next_predictor"),
+            ("near_masked", dict(near_masked_weight=1.0, zpred_weight=1.0), control, "full_predictor")):
+        model = build(**weights_kw)
+        theirs, ours = without.state_dict(), model.state_dict()
+        assert all(torch.equal(v, ours[k]) for k, v in theirs.items()), f"{name}: the other weights start as without it"
+        assert {k.split(".")[0] for k in set(ours) - set(theirs)} == {"near_head"}
+        predictor = getattr(model, predictor_name)
+        out = losses(model)
+        assert {name, "near_fit"} <= set(out.terms) and "near" not in out.terms
+        assert abs(float(sum(out.terms.values()) - out.total)) < 1e-4, name
+        assert reached(out.terms["near_fit"], model.near_head, model.encoder, predictor) == [True, False, False], \
+            f"{name}: the head learns from the target encoder's z alone"
+        assert reached(out.terms[name], model.near_head, model.encoder, predictor) == [False, True, True], \
+            f"{name}: a prediction is judged with the head held fixed"
+        assert all(p.grad is None for p in model.target.parameters())
+        for term in ("near_fit", name):
+            assert math.isfinite(out.stats[f"loss_{term}"]) and out.stats[f"loss_{term}"] > 0
+            assert out.stats[f"{term}_error"] > 0
+            assert all(0 <= out.stats[f"{term}_{key}"] <= 1 for key in ("exact", "exact_h1", "exact_h2", "exact_h3"))
+        if name == "near_next":                                         # each graded step, and their weighted mean
+            each = [out.stats[f"near_next_error_{k}"] for k in (1, 2)]
+            assert abs(out.stats["near_next_error"] - (each[0] + 0.5 * each[1]) / 1.5) < 1e-6
+        o = losses(model, ended, None)
+        assert not ended.rollout and torch.isfinite(o.total) and "near_fit" in o.terms
+        assert (name in o.terms) == (name == "near_masked")
+
+    # on the position's own z the head and the encoder learn together (not a prediction)
+    model = build(near_weight=1.0)
+    assert all(torch.equal(v, model.state_dict()[k]) for k, v in base.state_dict().items())
+    out = losses(model)
+    assert "near" in out.terms and "near_fit" not in out.terms and "near_exact_h3" in out.stats
+    assert reached(out.terms["near"], model.near_head, model.encoder, model.next_predictor) == [True, True, False]
+    assert torch.isfinite(losses(model, ended, None).total)
+
+    # beside the other two heads in all their forms, the heads fitting the online z: the head is built last (every
+    # other weight, and every other term of the loss, is as without it) and its fit term reaches the encoder too
+    six = dict(zhead_fit="online", zpred_weight=1.0, decode_next_weight=1.0, decode_masked_weight=1.0,
+               zlegal_next_weight=1.0, zlegal_masked_weight=1.0)
+    without, model = build(**six), build(near_next_weight=1.0, near_masked_weight=1.0, **six)
+    theirs, ours = without.state_dict(), model.state_dict()
+    assert all(torch.equal(v, ours[k]) for k, v in theirs.items())
+    assert {k.split(".")[0] for k in set(ours) - set(theirs)} == {"near_head"}
+    before, out = losses(without), losses(model)
+    assert set(out.terms) - set(before.terms) == {"near_fit", "near_next", "near_masked"}
+    assert all(abs(float(out.terms[k] - v)) < 1e-6 for k, v in before.terms.items())
+    assert abs(float(sum(out.terms.values()) - out.total)) < 1e-4
+    assert reached(out.terms["near_fit"], model.near_head, model.encoder, model.next_predictor) == [True, True, False]
+    assert reached(out.terms["near_next"], model.near_head, model.encoder, model.next_predictor) == [False, True, True]
+    assert reached(out.terms["near_masked"], model.near_head, model.encoder, model.full_predictor) == [False, True, True]
+
+    # what a configuration may not ask for
+    small_config("squares", near_weight=1.0, near_graph="king", near_max_hops=7).validate()
+    for bad in (dict(near_weight=-1.0), dict(near_next_weight=-1.0), dict(near_graph="pawn"), dict(near_max_hops=0),
+                dict(near_max_hops=3),                                   # any edge: no two squares are 3 hops apart
+                dict(near_graph="king", near_max_hops=8), dict(near_dim=0),
+                dict(zhead_fit="online", near_weight=1.0, near_next_weight=1.0)):
+        try:
+            small_config("squares", **bad).validate()
+            raise AssertionError(f"{bad} should be rejected")
+        except ValueError:
+            pass
+
+
 def test_heads_alone_train_without_the_latent_losses():
     """
     With the latent losses at 0 and the heads fitting the online z, nothing the target encoder makes reaches the

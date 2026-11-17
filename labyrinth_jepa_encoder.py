@@ -46,17 +46,19 @@ board instead, with answers the rules of chess give (no engine, no game results)
                      a decoder of the whole position. Its outputs are in board order, so z has to say
                      where every piece is, left and right included (a mirror-blind z cannot).
 
-Two heads read nothing but z, as whatever uses the trained encoder will, and can judge a PREDICTED z by the
-board it should stand for: the position decoder above, and a legal-move head (given z and a move named by
-its squares' files and ranks: is the move legal?). Each can be asked about three z:
+Three heads read nothing but z, as whatever uses the trained encoder will, and can judge a PREDICTED z by the
+board it should stand for: the position decoder above; a legal-move head (given z and a move named by its
+squares' files and ranks: is the move legal?); and a neighbourhood head (given z, a square named by its file
+and rank, and a number of hops in the chess graph: how many of each piece stand that near the square? See
+ZNearHead and hop_distances). Each can be asked about three z:
 
-    the position's own z      decode_weight, zlegal_weight: the online encoder's z of the whole board. The
-                              loss trains the head and the encoder together (not a prediction).
-    the predicted next z      decode_next_weight, zlegal_next_weight: the next-position predictor's output,
-                              judged against the position the move leads to.
-    the predicted whole z     decode_masked_weight, zlegal_masked_weight: the whole-board predictor's output
-                              from the masked board's z, judged against the whole board (with zpred_weight 0
-                              the predictor learns from these heads alone).
+    the position's own z      decode_weight, zlegal_weight, near_weight: the online encoder's z of the whole
+                              board. The loss trains the head and the encoder together (not a prediction).
+    the predicted next z      decode_next_weight, zlegal_next_weight, near_next_weight: the next-position
+                              predictor's output, judged against the position the move leads to.
+    the predicted whole z     decode_masked_weight, zlegal_masked_weight, near_masked_weight: the whole-board
+                              predictor's output from the masked board's z, judged against the whole board
+                              (with zpred_weight 0 the predictor learns from these heads alone).
 
 For the two predicted z the head learns only from the target encoder's z of real positions (no gradient
 reaches the encoder that way) and is held fixed while it judges a prediction, so that loss moves the
@@ -165,6 +167,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
 import random
 from dataclasses import dataclass
@@ -189,6 +192,7 @@ ZHEAD_FITS = ("target", "online")
 MOVE_ENCODINGS = ("tokens", "squares", "rank_file")
 MOVE_FRAMES = ("start", "mover")
 ROLLOUT_TARGETS = ("all", "log")
+NEAR_GRAPHS = ("all", "knight", "bishop", "rook", "king", "queen")
 
 
 # ##### ##### ##### ##### #####
@@ -312,6 +316,21 @@ class JEPAConfig:
     zlegal_masked_weight: float = 0.0   # ... on the whole-board z predicted from the masked board's z
     zlegal_hidden: int = 1024           # the head's two MLPs (one for z, one for the move) have this hidden width
     zlegal_dim: int = 512               # and compare vectors of this size
+    near_weight: float = 0.0            # the neighbourhood head on the position's own (online) z: for a named square
+                                        # and a number of hops, how many of each piece stand that near it
+    near_next_weight: float = 0.0       # ... on the predicted next z, against the next position
+    near_masked_weight: float = 0.0     # ... on the whole-board z predicted from the masked board's z
+    near_graph: str = "all"             # the edges that count as a hop: "all" (any edge of the chess graph: a queen's
+                                        # or a knight's move on an empty board, so no two squares are more than 2
+                                        # hops apart) or one piece's edges alone ("king": up to 7 hops, "knight":
+                                        # up to 6, "bishop", "rook", "queen": up to 2). See hop_distances
+    near_max_hops: int = 1              # the head is asked about every number of hops from 1 to this
+    near_exact: bool = False            # False: the pieces 1 to k hops from the square ("within k hops"); True:
+                                        # those exactly k hops from it. The two are the same question at 1 hop
+    near_hidden: int = 1024             # the head's two MLPs (one for z, one for the square and the hops) have this
+                                        # hidden width
+    near_dim: int = 128                 # and compare vectors of this size, one per piece type from z (with 64 or
+                                        # more the head can be exact: the counts are sums over 64 squares)
     zhead_fit: str = "target"           # what a head judging predictions learns from: "target" (the target
                                         # encoder's z of real positions, no gradient into the encoder) or
                                         # "online" (the online encoder's z of the whole board, gradient on)
@@ -404,6 +423,10 @@ class JEPAConfig:
         return self.zlegal_next_weight > 0 or self.zlegal_masked_weight > 0
 
     @property
+    def near_judges_predictions(self) -> bool:
+        return self.near_next_weight > 0 or self.near_masked_weight > 0
+
+    @property
     def mark_dim(self) -> int:
         """How many left / right mark features the square GAT layers and the masked-square predictor's read
         on top of edge_dim (the unpooling layers do not get them)."""
@@ -490,14 +513,23 @@ class JEPAConfig:
         if self.count_weight < 0 or self.legal_weight < 0 or self.decode_weight < 0:
             raise ValueError("count_weight, legal_weight and decode_weight must be at least 0")
         if min(self.decode_next_weight, self.decode_masked_weight, self.zlegal_weight, self.zlegal_next_weight,
-               self.zlegal_masked_weight) < 0:
+               self.zlegal_masked_weight, self.near_weight, self.near_next_weight, self.near_masked_weight) < 0:
             raise ValueError("the z heads' weights must be at least 0")
         if self.zhead_fit not in ZHEAD_FITS:
             raise ValueError(f"zhead_fit must be one of {ZHEAD_FITS}")
         if self.zhead_fit == "online" and ((self.decodes_predictions and self.decode_weight > 0)
-                                           or (self.zlegal_judges_predictions and self.zlegal_weight > 0)):
+                                           or (self.zlegal_judges_predictions and self.zlegal_weight > 0)
+                                           or (self.near_judges_predictions and self.near_weight > 0)):
             raise ValueError("with zhead_fit 'online' a head judging predictions already learns from the online z "
-                             "of the whole board: leave decode_weight / zlegal_weight at 0")
+                             "of the whole board: leave decode_weight / zlegal_weight / near_weight at 0")
+        if self.near_graph not in NEAR_GRAPHS:
+            raise ValueError(f"near_graph must be one of {NEAR_GRAPHS}")
+        if self.near_hidden < 1 or self.near_dim < 1:
+            raise ValueError("near_hidden and near_dim must be at least 1")
+        farthest = int(hop_distances(self.near_graph).max())
+        if not 1 <= self.near_max_hops <= farthest:
+            raise ValueError(f"near_max_hops must be between 1 and {farthest}: along near_graph '{self.near_graph}' "
+                             f"no two squares are more than {farthest} hops apart")
         if not 0 < self.rollout_ramp_fraction <= 1 or self.rollout_step_decay <= 0:
             raise ValueError("need 0 < rollout_ramp_fraction <= 1 and rollout_step_decay > 0")
         if not 0 <= self.mask_min_ratio <= self.mask_max_ratio <= 1:
@@ -1207,6 +1239,109 @@ def legal_scores(logits: torch.Tensor, labels: torch.Tensor) -> Tuple[torch.Tens
     return loss, scores
 
 
+@functools.lru_cache(maxsize=None)
+def hop_distances(graph: str = "all") -> torch.Tensor:
+    """
+    [64, 64] how many hops apart two squares are (square = 8 * rank + file): 0 on the diagonal, -1 where no
+    path joins them. A hop is one edge of the chess graph. With graph "all" that is any of its position-
+    independent edges, which join every two squares a queen's or a knight's move apart on an empty board
+    (move_pairs()): a square has 23 to 35 squares one hop away, and every other square is two hops away. With
+    "knight", "bishop", "rook", "king" or "queen" it is that piece's edges alone: a king's hops are the
+    distance in king moves (up to 7), a knight's go up to 6, and a bishop never reaches the other colour.
+    What stands on the board plays no part (the edges are there whether or not a piece blocks the way).
+    The result is shared between calls: do not change it.
+    """
+    lists = cg.get_chess_graph_edges()                                  # the nine static edge lists, by edge type
+    one_piece = {"knight": 4, "bishop": 5, "rook": 6, "king": 7, "queen": 8}
+    edges = set().union(*lists) if graph == "all" else lists[one_piece[graph]]
+    step = torch.zeros(64, 64)
+    for a, b in edges:
+        step[a, b] = step[b, a] = 1.0
+    reached = torch.eye(64, dtype=torch.bool)
+    distance = torch.full((64, 64), -1, dtype=torch.long)
+    distance[reached] = 0
+    for hops in range(1, 64):
+        new = (reached.float() @ step > 0) & ~reached
+        if not bool(new.any()):
+            break
+        distance[new] = hops
+        reached |= new
+    return distance
+
+
+NEAR_COUNTS = 12
+
+
+class ZNearHead(nn.Module):
+    """
+    What stands near a square? From z of a position (layer-normalized), a square named by its file and rank in
+    the position's frame (the side to move at the bottom) and a number of hops k: how many of the side to
+    move's pawns, knights, bishops, rooks, queens and kings, then of the other side's (NEAR_COUNTS numbers, in
+    piece_counts' order), stand 1 to k hops from the square, or with near_exact exactly k hops from it.
+    hop_distances says how far apart two squares are; the square itself is not counted (what stands on it
+    is the decoder's question), so at 1 hop the two forms ask the same thing.
+
+    An MLP turns z into one vector per piece type, another turns the square's name and the hop count into one
+    vector, and their dot products (plus a bias per count, which the second MLP gives) are the counts, so one
+    pass answers for every square and every hop count from 1 to near_max_hops. Nothing but z says what the
+    position is. Graded against the board (counts()).
+    """
+
+    NAME_DIM = 32
+
+    def __init__(self, config: JEPAConfig):
+        super().__init__()
+        c = config
+        self.max_hops = c.near_max_hops
+        self.names = nn.ModuleList([nn.Embedding(8, self.NAME_DIM), nn.Embedding(8, self.NAME_DIM),
+                                    nn.Embedding(self.max_hops, self.NAME_DIM)])         # file, rank, hops
+        self.position = _mlp([c.z_dim, c.near_hidden, NEAR_COUNTS * c.near_dim])
+        self.query = _mlp([3 * self.NAME_DIM, c.near_hidden, c.near_dim + NEAR_COUNTS])
+        square = torch.arange(64).repeat(self.max_hops)                 # query = (hops - 1) * 64 + square
+        hops = torch.arange(1, self.max_hops + 1).repeat_interleave(64)
+        distance = hop_distances(c.near_graph)[square]                  # [queries, 64]
+        near = distance == hops[:, None] if c.near_exact else (distance >= 1) & (distance <= hops[:, None])
+        self.register_buffer("parts", torch.stack([square % 8, square // 8, hops - 1]), persistent=False)
+        self.register_buffer("near", near.float(), persistent=False)    # [queries, 64] the squares each one counts
+
+    @property
+    def num_queries(self) -> int:
+        return self.parts.size(1)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """z [R, z_dim] -> [R, num_queries, NEAR_COUNTS]; query (k - 1) * 64 + s asks about square s and k hops."""
+        query = self.query(torch.cat([names(part) for names, part in zip(self.names, self.parts)], dim=-1))
+        position = self.position(F.layer_norm(z, z.shape[-1:])).view(z.size(0), NEAR_COUNTS, -1)
+        return (torch.einsum("rpd,qd->rqp", position, query[:, :-NEAR_COUNTS]) * position.size(-1) ** -0.5
+                + query[:, -NEAR_COUNTS:])
+
+    def counts(self, graphs: ld.GraphBatch) -> torch.Tensor:
+        """[R, num_queries, NEAR_COUNTS] the answers for the positions in graphs (float, whole numbers)."""
+        x = graphs.x.view(graphs.num_graphs, 64, -1)
+        hostile, pieces = x[..., :1], x[..., 1:7]
+        stands = torch.cat([pieces * (1 - hostile), pieces * hostile], dim=-1)          # [R, 64, NEAR_COUNTS]
+        return torch.einsum("qs,rsp->rqp", self.near, stands)
+
+
+def near_scores(predicted: torch.Tensor, counts: torch.Tensor,
+                max_hops: int = 1) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """
+    The neighbourhood head's loss against ZNearHead.counts: the smooth L1 loss, averaged over every count (as the
+    piece-count decoder's is; it starts near 1 and is near 0.005 with 97% of the queries right, the scale of
+    the other heads' losses). Scores, where a query is a position, a square and a number of hops: "exact", the
+    share of queries with every count right once rounded; "error", how far off a count is on average, in
+    pieces; and with max_hops > 1, "exact_h<k>" for each number of hops k.
+    """
+    loss = F.smooth_l1_loss(predicted, counts)
+    with torch.no_grad():
+        right = (predicted.round() == counts).all(-1)                                   # [R, queries]
+        scores = {"exact": float(right.float().mean()), "error": float((predicted - counts).abs().mean())}
+        if max_hops > 1:
+            per_hop = right.view(right.size(0), max_hops, 64).float().mean((0, 2)).tolist()
+            scores.update({f"exact_h{k}": share for k, share in enumerate(per_hop, start=1)})
+    return loss, scores
+
+
 def held_fixed(head: nn.Module, *inputs: torch.Tensor) -> torch.Tensor:
     """head(*inputs) with the head's weights held fixed: the gradient reaches the inputs, not the head."""
     return torch.func.functional_call(head, {name: p.detach() for name, p in head.named_parameters()}, inputs)
@@ -1316,8 +1451,8 @@ class JEPALosses:
     stats: Dict[str, float]     # diagnostics for logging
     # Each term's weighted share of total, which they add up to: "mask", "next", "zpred", "inverse", "count",
     # "legal", "decode", "decode_fit", "decode_next", "decode_masked", "zlegal", "zlegal_fit", "zlegal_next",
-    # "zlegal_masked", "anticollapse_<embedding>" (masked, full, squares), "decorrelation", "rl". For measuring what each
-    # term alone does to the gradient.
+    # "zlegal_masked", "near", "near_fit", "near_next", "near_masked", "anticollapse_<embedding>" (masked, full,
+    # squares), "decorrelation", "rl". For measuring what each term alone does to the gradient.
     terms: Dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
@@ -1335,7 +1470,8 @@ class LabyrinthJEPA(nn.Module):
         self.mask_predictor = MaskPredictor(config)
         self.next_predictor = NextPredictor(config)
         self.full_predictor = FullPredictor(config) \
-            if config.zpred_weight > 0 or config.decode_masked_weight > 0 or config.zlegal_masked_weight > 0 else None
+            if (config.zpred_weight > 0 or config.decode_masked_weight > 0 or config.zlegal_masked_weight > 0
+                or config.near_masked_weight > 0) else None
         self.move_predictor = MovePredictor(config) if config.inverse_weight > 0 else None
         # The head the anti-collapse terms act on (none: they act on z itself); never part of the encoder
         self.projector = _mlp([config.z_dim] + [config.projector_hidden] * (config.projector_layers - 1)
@@ -1350,6 +1486,8 @@ class LabyrinthJEPA(nn.Module):
             if config.decode_weight > 0 or config.decodes_predictions else None              # (after the two above)
         self.zlegal_head = ZLegalHead(config) \
             if config.zlegal_weight > 0 or config.zlegal_judges_predictions else None        # (and after that)
+        self.near_head = ZNearHead(config) \
+            if config.near_weight > 0 or config.near_judges_predictions else None            # (and last of all)
 
     def trainable_parameters(self) -> List[nn.Parameter]:
         return [p for n, p in self.named_parameters() if not n.startswith("target.")]
@@ -1470,9 +1608,10 @@ class LabyrinthJEPA(nn.Module):
                                                & (to_logits.argmax(-1) == to_square)).float().mean())
 
         # ---- the board's own facts, from the online encoder's reading of the whole board ----
-        online_fit = c.zhead_fit == "online" and (c.decodes_predictions or c.zlegal_judges_predictions)
+        online_fit = c.zhead_fit == "online" and (c.decodes_predictions or c.zlegal_judges_predictions
+                                                  or c.near_judges_predictions)
         if (self.count_decoder is not None or self.legal_head is not None or c.decode_weight > 0 or c.zlegal_weight > 0
-                or online_fit):
+                or c.near_weight > 0 or online_fit):
             whole = ctx_full if ctx_full is not None else self.encoder(batch.full, rng=rng)
         if self.count_decoder is not None:
             counts = piece_counts(batch.full)
@@ -1568,6 +1707,23 @@ class LabyrinthJEPA(nn.Module):
                         lambda step, pred: legal_scores(held_fixed(head, pred), by_step[id(step)])))
                 if c.zlegal_masked_weight > 0:
                     add("zlegal_masked", c.zlegal_masked_weight, *legal_scores(held_fixed(head, whole_pred), now))
+
+        if self.near_head is not None:
+            near = self.near_head
+            around = near.counts(batch.full)
+            if c.near_weight > 0:
+                add("near", c.near_weight, *near_scores(near(whole.z), around, near.max_hops))
+            if c.near_judges_predictions:
+                later = [near.counts(step.graphs) for _, step, _, _ in graded]
+                add("near_fit", 1.0,
+                    *near_scores(near(real_z), torch.cat([around] + later[:len(fit_steps)]), near.max_hops))
+                if c.near_next_weight > 0 and graded:
+                    counts_of = {id(step): counts for (_, step, _, _), counts in zip(graded, later)}
+                    add("near_next", c.near_next_weight, *over_steps(
+                        lambda step, pred: near_scores(held_fixed(near, pred), counts_of[id(step)], near.max_hops)))
+                if c.near_masked_weight > 0:
+                    add("near_masked", c.near_masked_weight,
+                        *near_scores(held_fixed(near, whole_pred), around, near.max_hops))
 
         # ---- anti-collapse regularization on the online encoder's embeddings ----
         anticollapse = total.new_zeros(())
@@ -1671,6 +1827,7 @@ def describe(config: JEPAConfig) -> Dict[str, Any]:
         "legal_head_params": count_parameters(model.legal_head) if model.legal_head is not None else 0,
         "board_decoder_params": count_parameters(model.board_decoder) if model.board_decoder is not None else 0,
         "zlegal_head_params": count_parameters(model.zlegal_head) if model.zlegal_head is not None else 0,
+        "near_head_params": count_parameters(model.near_head) if model.near_head is not None else 0,
         "projector_params": count_parameters(model.projector) if model.projector is not None else 0,
         "max_tokens": config.max_tokens,
         "z_dim": config.z_dim,

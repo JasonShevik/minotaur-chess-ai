@@ -175,6 +175,25 @@ def test_long_sparse_rollouts_whole_board_term_and_projector_train():
         assert "projector" in norms["anticollapse_full"] and norms["zpred"]["readout"] > 0
 
 
+def test_neighbourhood_head_trains_and_is_logged():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cache = make_cache(tmp)
+        cfg = tiny_config("squares", readout="concat", readout_hidden=32, move_encoding="rank_file", zhead_fit="online",
+                          near_next_weight=1.0, near_masked_weight=1.0, near_graph="king", near_max_hops=2,
+                          near_exact=True, near_hidden=32, near_dim=8, zpred_hidden=32)
+        messages = []
+        result = tj.train(cfg, tiny_run(cache, None, total_steps=6, eval_every=3, grad_terms_every=3), log=messages.append)
+        steps = [h for h in result["history"] if "loss" in h]
+        for name in ("near_fit", "near_next", "near_masked"):
+            assert all(f"loss_{name}" in h and f"{name}_exact_h2" in h for h in steps), name
+        assert any("near real z=" in m and "near next z=" in m and "near masked z=" in m and "off by" in m
+                   for m in messages)
+        evaluation = [h for h in result["history"] if "eval" in h][-1]["eval"]
+        assert {"val_loss_near_fit", "val_near_next_exact", "val_near_masked_error"} <= set(evaluation)
+        norms = [h for h in result["history"] if "grad_terms" in h][-1]["grad_terms"]["norms"]
+        assert {"near_fit", "near_next", "near_masked"} <= set(norms) and norms["near_next"]["readout"] > 0
+
+
 def test_every_variant_trains():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         cache = make_cache(tmp)
