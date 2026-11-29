@@ -444,6 +444,7 @@ class JEPAConfig:
     mask_min_ratio: float = 0.15
     mask_max_ratio: float = 0.40
     mask_max_block_radius: int = 1
+    mask_max_block_side: int = 0     # above 0: blocks of side 1 to this (1x1, 2x2, ...) instead of blocks by radius
 
     # ----- Optimizer (read by the training loop) -----
     lr: float = 3e-4
@@ -466,7 +467,7 @@ class JEPAConfig:
         return values
 
     def mask_config(self) -> ld.MaskConfig:
-        return ld.MaskConfig(self.mask_min_ratio, self.mask_max_ratio, self.mask_max_block_radius)
+        return ld.MaskConfig(self.mask_min_ratio, self.mask_max_ratio, self.mask_max_block_radius, self.mask_max_block_side)
 
     @property
     def uses_unpool(self) -> bool:
@@ -641,6 +642,8 @@ class JEPAConfig:
             raise ValueError("need 0 < rollout_ramp_fraction <= 1 and rollout_step_decay > 0")
         if not 0 <= self.mask_min_ratio <= self.mask_max_ratio <= 1:
             raise ValueError("need 0 <= mask_min_ratio <= mask_max_ratio <= 1")
+        if not 0 <= self.mask_max_block_side <= 8:
+            raise ValueError("mask_max_block_side must be from 0 (blocks by radius) to 8")
 
 
 def _mlp(sizes: Sequence[int]) -> nn.Sequential:

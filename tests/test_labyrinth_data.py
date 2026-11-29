@@ -158,6 +158,36 @@ def test_masks_have_the_configured_size_and_are_reproducible():
         assert torch.equal(m, ld.sample_mask(random.Random(i), cfg))
 
 
+EXPECTED_DEFAULT_MASK = [3, 4, 5, 11, 12, 13, 19, 20, 21, 24, 25, 26, 32, 33, 34, 36, 37, 38, 40, 41, 42, 52, 53]
+
+
+def test_masks_of_blocks_by_side():
+    """max_block_side: 1x1 up to that side, whole blocks on the board; the old blocks by radius draw as they did."""
+    old = ld.MaskConfig(0.15, 0.40, 1)
+    assert old == ld.MaskConfig() and old.max_block_side == 0
+    # (the default sampler's draws, pinned: stored labels and every run so far depend on them)
+    assert torch.nonzero(ld.sample_mask(random.Random(0), old)).flatten().tolist() == EXPECTED_DEFAULT_MASK
+    light = ld.MaskConfig(min_ratio=0.03, max_ratio=0.15, max_block_side=2)
+    sizes = []
+    for i in range(400):
+        m = ld.sample_mask(random.Random(i), light)
+        assert torch.equal(m, ld.sample_mask(random.Random(i), light))
+        sizes.append(int(m.sum()))
+    assert min(sizes) == 2 and max(sizes) == 10 and 5.0 < sum(sizes) / len(sizes) < 7.0
+    # exactly four squares from blocks of side 2 only... with side 1 or 2 a four-square mask is often one 2x2 block
+    four = ld.MaskConfig(min_ratio=4 / 64, max_ratio=4 / 64, max_block_side=2)
+    blocks = 0
+    for i in range(300):
+        squares = torch.nonzero(ld.sample_mask(random.Random(i), four)).flatten().tolist()
+        assert len(squares) == 4
+        rows, files = {sq // 8 for sq in squares}, {sq % 8 for sq in squares}
+        blocks += len(rows) == 2 and len(files) == 2 and max(rows) - min(rows) == 1 and max(files) - min(files) == 1
+    assert 20 < blocks < 280, "some masks are one 2x2 block, some are not"
+    # side 1: single squares only, any square
+    ones = ld.MaskConfig(min_ratio=1 / 64, max_ratio=1 / 64, max_block_side=1)
+    assert len({int(torch.nonzero(ld.sample_mask(random.Random(i), ones))) for i in range(2000)}) == 64
+
+
 def test_masked_view_follows_the_rules():
     rng = random.Random(3)
     saw_castling_drop = saw_ep_clear = 0

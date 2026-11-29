@@ -446,10 +446,13 @@ class MaskConfig:
     Masks are unions of square blocks: a random square and every square within a random Chebyshev
     radius of it (radius 0 is one square, 1 a 3x3 block, 2 a 5x5 block), added until the mask
     covers a random fraction of the board between min_ratio and max_ratio.
+    max_block_side > 0 sets the blocks by their side instead: a side from 1 to that many squares (1x1, 2x2,
+    ...), the whole block somewhere on the board; max_block_radius then plays no part.
     """
     min_ratio: float = 0.15
     max_ratio: float = 0.40
     max_block_radius: int = 1
+    max_block_side: int = 0
 
 
 def sample_mask(rng: random.Random, config: MaskConfig) -> torch.Tensor:
@@ -457,11 +460,16 @@ def sample_mask(rng: random.Random, config: MaskConfig) -> torch.Tensor:
     target = max(1, round(rng.uniform(config.min_ratio, config.max_ratio) * 64))
     masked: set = set()
     while len(masked) < target:
-        centre = rng.randrange(64)
-        r = rng.randint(0, config.max_block_radius)
-        cr, cf = divmod(centre, 8)
-        block = [rr * 8 + ff for rr in range(max(0, cr - r), min(8, cr + r + 1))
-                 for ff in range(max(0, cf - r), min(8, cf + r + 1))]
+        if config.max_block_side > 0:
+            side = rng.randint(1, config.max_block_side)
+            top, left = rng.randrange(9 - side), rng.randrange(9 - side)
+            block = [(top + a) * 8 + left + b for a in range(side) for b in range(side)]
+        else:
+            centre = rng.randrange(64)
+            r = rng.randint(0, config.max_block_radius)
+            cr, cf = divmod(centre, 8)
+            block = [rr * 8 + ff for rr in range(max(0, cr - r), min(8, cr + r + 1))
+                     for ff in range(max(0, cf - r), min(8, cf + r + 1))]
         rng.shuffle(block)
         for sq in block:
             if len(masked) >= target:
