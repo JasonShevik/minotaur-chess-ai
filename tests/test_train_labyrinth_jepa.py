@@ -511,6 +511,19 @@ def test_a_run_can_start_from_another_runs_checkpoint():
             assert "other sizes" in str(error)
 
 
+def test_the_masked_view_comes_in_on_a_ramp_during_a_run():
+    """masked_ramp_*: each step's losses take the factor the schedule gives for the positions seen before it."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cache = make_cache(tmp)
+        cfg = heads_config(masked_ramp_start=16, masked_ramp_positions=32, masked_ramp_floor=0.1)
+        settings = dict(total_steps=6, eval_every=0, probe_positions=0, grad_terms_every=0, checkpoint_every=0, snapshot_first=0)
+        result = tj.train(cfg, tiny_run(cache, os.path.join(tmp, "ramp"), **settings), log=quiet)
+        steps = [h for h in result["history"] if "loss" in h]
+        assert [round(h["masked_scale"], 4) for h in steps] == [0.1, 0.1, 0.1, 0.325, 0.55, 0.775]     # batches of 8
+        plain = tj.train(heads_config(), tiny_run(cache, os.path.join(tmp, "plain"), **settings), log=quiet)
+        assert not any("masked_scale" in h for h in plain["history"])
+
+
 def test_a_run_with_branches_trains_and_sits_the_one_line_exam():
     """rollout_branches reach the training and validation batches; the exam stays one line of play for every run."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

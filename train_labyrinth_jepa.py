@@ -776,8 +776,9 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
         # The heads' scores (boards decoded, threats found, ...) only on the steps that are logged: scoring
         # takes a good part of a small batch's step and changes nothing in the losses
         logged = (step + 1) % run.log_every == 0 or step + 1 == run.total_steps
+        masked_scale = lje.masked_schedule(config, step * batch_size)
         out = model.losses(batch, rng=gen, rollout_weights=rollout_weights, threat_weights=threat_weights,
-                           with_scores=logged)
+                           with_scores=logged, masked_scale=masked_scale)
         opt.zero_grad(set_to_none=True)
         if not torch.isfinite(out.total):
             skips += 1
@@ -823,6 +824,8 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
                      "rollout_weights": list(rollout_weights),
                      "momentum": model.momentum_at(step, run.total_steps), "grad_norm": float(grad_norm),
                      "positions_per_s": positions_since / max(1e-9, now - t_last), **out.stats}
+            if config.masked_ramp_positions > 0:
+                entry["masked_scale"] = masked_scale
             if device.type == "cuda":
                 entry["gpu_peak_gb"] = torch.cuda.max_memory_allocated(device) / 2**30
                 entry["gpu_reserved_gb"] = torch.cuda.max_memory_reserved(device) / 2**30

@@ -1813,6 +1813,60 @@ def test_threat_head_learns_from_real_z_and_judges_predictions_held_fixed():
     assert described["zthreat_head_params"] == 64 * (2 * 4096) + 2 * 4096
 
 
+def test_the_masked_view_can_come_in_on_a_ramp_and_the_threat_head_can_pull_less():
+    """
+    masked_scale (masked_schedule gives it) is a factor on every term that reads the masked board; the other terms
+    stay as they are, and the regularizer weighs the same in all, the whole board's share making up for the masked
+    board's. zthreat_fit_weight is the weight of the threat head's own-z term. At the defaults nothing changes.
+    """
+    ramp = small_config("squares", masked_ramp_positions=1000, masked_ramp_start=5000, masked_ramp_floor=0.1)
+    ramp.validate()
+    assert [round(lje.masked_schedule(ramp, n), 4) for n in (0, 5000, 5500, 6000, 9000)] == [0.1, 0.1, 0.55, 1.0, 1.0]
+    assert lje.masked_schedule(small_config("squares"), 0) == 1.0, "no ramp unless asked for"
+    for bad in (dict(masked_ramp_floor=0.0), dict(masked_ramp_positions=-1), dict(zthreat_fit_weight=0.0)):
+        try:
+            small_config("squares", **bad).validate()
+            raise AssertionError(f"{bad} should be rejected")
+        except ValueError:
+            pass
+
+    heads = dict(transformer_layers=0, move_encoding="rank_file", zhead_fit="online", zpred_weight=1.0,
+                 decode_next_weight=1.0, decode_masked_weight=1.0, zthreat_next_weight=1.0, zthreat_masked_weight=1.0,
+                 zthreat_plies=1, zthreat_mode="count", zthreat_dim=8, zthreat_hidden=12, rollout_max_steps=2,
+                 anticollapse="sigreg", anticollapse_views="both")
+    cfg = small_config("squares", **heads)
+    torch.manual_seed(0)
+    model = lje.LabyrinthJEPA(cfg)
+    rnd = random.Random(0)
+    batch = ld.collate_jepa([ld.build_sample(f, rnd, cfg.mask_config(), rollout_steps=2,
+                                             threats=SearchedThreats(1, rollout_steps=2)) for f in FENS])
+
+    def losses(m, **more):
+        return m.losses(batch, rng=torch.Generator().manual_seed(0), rollout_weights=[1.0, 1.0], **more)
+
+    full, part = losses(model), losses(model, masked_scale=0.25)
+    assert float(losses(model, masked_scale=1.0).total) == float(full.total)
+    masked = ("mask", "zpred", "decode_masked", "zthreat_masked")
+    assert set(masked) < set(full.terms) and {"anticollapse_masked", "anticollapse_full"} < set(full.terms)
+    for name, term in full.terms.items():
+        if name in masked:
+            assert float(term) > 0 and abs(float(part.terms[name]) - 0.25 * float(term)) < 1e-6, name
+        elif not name.startswith("anticollapse"):
+            assert abs(float(part.terms[name]) - float(term)) < 1e-6, name
+    # the regularizer: half and half becomes 0.25 to 1, of the same two readings
+    assert abs(float(part.terms["anticollapse_masked"]) - float(full.terms["anticollapse_masked"]) * 2 * 0.25 / 1.25) < 1e-6
+    assert abs(float(part.terms["anticollapse_full"]) - float(full.terms["anticollapse_full"]) * 2 / 1.25) < 1e-6
+    assert abs(float(part.total) - sum(float(t) for t in part.terms.values())) < 1e-4
+    assert {k: v for k, v in part.stats.items() if k.startswith("loss_")} == {k: v for k, v in full.stats.items() if k.startswith("loss_")}
+
+    low = lje.LabyrinthJEPA(small_config("squares", **heads, zthreat_fit_weight=0.25))
+    low.load_state_dict(model.state_dict())
+    out = losses(low)
+    assert abs(float(out.terms["zthreat_fit"]) - 0.25 * float(full.terms["zthreat_fit"])) < 1e-6
+    assert out.stats["loss_zthreat_fit"] == full.stats["loss_zthreat_fit"], "the loss itself is the same"
+    assert all(abs(float(out.terms[name]) - float(term)) < 1e-6 for name, term in full.terms.items() if name != "zthreat_fit")
+
+
 def test_validation_rejects_bad_move_settings():
     for bad in (dict(move_encoding="names"), dict(inverse_weight=-1.0), dict(move_encoding="rank_file", d_model=33)):
         try:

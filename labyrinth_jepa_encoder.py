@@ -373,6 +373,9 @@ class JEPAConfig:
     zthreat_weight: float = 0.0         # on the position's own (online) z; with all three at 0 there is no head
     zthreat_next_weight: float = 0.0    # ... on the predicted next z, against the next position's threats
     zthreat_masked_weight: float = 0.0  # ... on the whole-board z predicted from the masked board's z
+    zthreat_fit_weight: float = 1.0     # with zhead_fit "online": the weight of the head's own learning from the
+                                        # position's z, which trains the encoder too (gradient on). Lowered together
+                                        # with the two above, the whole head pulls less on the encoder
     zthreat_plies: int = 2              # the head answers for 0, 1, ..., this many plies of play (the labels
                                         # must be at least this deep)
     zthreat_rollout_steps: int = 2      # the predicted next z is judged on the positions after this many of the
@@ -445,6 +448,12 @@ class JEPAConfig:
     mask_max_ratio: float = 0.40
     mask_max_block_radius: int = 1
     mask_max_block_side: int = 0     # above 0: blocks of side 1 to this (1x1, 2x2, ...) instead of blocks by radius
+    masked_ramp_positions: int = 0   # above 0: everything that reads the masked board comes in gradually (for a run
+                                     # that starts from one trained without it): its losses and the regularizer's
+                                     # share for it count masked_ramp_floor until masked_ramp_start positions have
+                                     # been seen, then rise in a straight line to 1 over this many (masked_schedule)
+    masked_ramp_start: int = 0
+    masked_ramp_floor: float = 0.01
 
     # ----- Optimizer (read by the training loop) -----
     lr: float = 3e-4
@@ -630,6 +639,8 @@ class JEPAConfig:
                              "of the whole board: leave decode_weight / zlegal_weight / zthreat_weight at 0")
         if min(self.zthreat_weight, self.zthreat_next_weight, self.zthreat_masked_weight, self.zthreat_count_weight) < 0:
             raise ValueError("the legal-threat head's weights must be at least 0")
+        if self.zthreat_fit_weight <= 0:
+            raise ValueError("zthreat_fit_weight must be above 0: it is what the head itself learns from")
         if self.zthreat_head not in THREAT_HEADS:
             raise ValueError(f"zthreat_head must be one of {THREAT_HEADS}")
         if self.zthreat_mode not in THREAT_MODES:
@@ -644,6 +655,8 @@ class JEPAConfig:
             raise ValueError("need 0 <= mask_min_ratio <= mask_max_ratio <= 1")
         if not 0 <= self.mask_max_block_side <= 8:
             raise ValueError("mask_max_block_side must be from 0 (blocks by radius) to 8")
+        if self.masked_ramp_positions < 0 or self.masked_ramp_start < 0 or not 0 < self.masked_ramp_floor <= 1:
+            raise ValueError("need masked_ramp_positions >= 0, masked_ramp_start >= 0 and 0 < masked_ramp_floor <= 1")
 
 
 def _mlp(sizes: Sequence[int]) -> nn.Sequential:
@@ -1605,6 +1618,19 @@ def threat_schedule(config: JEPAConfig, positions_seen: int) -> List[float]:
     return weights
 
 
+def masked_schedule(config: JEPAConfig, positions_seen: int) -> float:
+    """
+    What everything that reads the masked board counts after positions_seen training positions, as a factor on
+    its weights: 1 without a ramp (masked_ramp_positions = 0); with one, masked_ramp_floor up to masked_ramp_start
+    positions, then a straight line to 1 over masked_ramp_positions.
+    """
+    c = config
+    if c.masked_ramp_positions <= 0:
+        return 1.0
+    progress = min(1.0, max(0.0, (positions_seen - c.masked_ramp_start) / c.masked_ramp_positions))
+    return c.masked_ramp_floor + (1.0 - c.masked_ramp_floor) * progress
+
+
 class LegalMoveHead(nn.Module):
     """
     For an edge of the chess graph: does a legal move go from its first square to its second? It reads
@@ -1789,7 +1815,8 @@ class LabyrinthJEPA(nn.Module):
 
     def losses(self, batch: ld.JEPABatch, rng: Optional[torch.Generator] = None,
                rollout_weights: Optional[Sequence[float]] = None,
-               threat_weights: Optional[Sequence[float]] = None, with_scores: bool = True) -> JEPALosses:
+               threat_weights: Optional[Sequence[float]] = None, with_scores: bool = True,
+               masked_scale: float = 1.0) -> JEPALosses:
         """
         All training losses for one batch (already on the model's device). rollout_weights: the loss
         weight of each rollout step (rollout_schedule gives them); its length is how many moves ahead to
@@ -1799,6 +1826,9 @@ class LabyrinthJEPA(nn.Module):
         every ply at 1). with_scores False leaves the z heads' scores (boards decoded, threats found, ...) out
         of stats: the same losses and gradients without the work of scoring, which a step that is not logged
         has no use for.
+        masked_scale: a factor on the weight of every term that reads the masked board (masked_schedule gives it):
+        the masked-square loss, the whole-board prediction, the heads judging that prediction, and the masked
+        board's share of the regularizer, which the whole board's share makes up for. 1: as the config says.
         """
         c = self.config
         B = batch.num_graphs
@@ -1852,7 +1882,7 @@ class LabyrinthJEPA(nn.Module):
             ctx_full, next_per_pos, next_loss = None, None, mask_loss.new_zeros(())
         stats["rollout_steps"] = float(len(steps))
 
-        contributions = {"mask": c.mask_weight * mask_loss, "next": c.next_weight * next_loss}
+        contributions = {"mask": c.mask_weight * masked_scale * mask_loss, "next": c.next_weight * next_loss}
         total = contributions["mask"] + contributions["next"]
 
         # ---- the whole board's z from the masked board's z ----
@@ -1863,7 +1893,7 @@ class LabyrinthJEPA(nn.Module):
             zpred_loss = zpred_rows.mean()
             if rl_on and c.zpred_weight > 0:
                 charged["masked"].append(c.zpred_weight * zpred_rows.detach())
-            contributions["zpred"] = c.zpred_weight * zpred_loss
+            contributions["zpred"] = c.zpred_weight * masked_scale * zpred_loss
             total = total + contributions["zpred"]
             stats["loss_zpred"] = float(zpred_loss.detach())
 
@@ -1968,7 +1998,7 @@ class LabyrinthJEPA(nn.Module):
                     lambda step, pred: decode_scores(held_fixed(decoder, pred), square_classes(step.graphs), with_scores)))
             if c.decode_masked_weight > 0:
                 masked_logits = held_fixed(decoder, whole_pred)
-                add("decode_masked", c.decode_masked_weight,
+                add("decode_masked", c.decode_masked_weight * masked_scale,
                     *decode_scores(masked_logits, square_classes(batch.full), with_scores))
                 if rl_on:
                     charged["masked"].append(c.decode_masked_weight
@@ -1989,7 +2019,7 @@ class LabyrinthJEPA(nn.Module):
                     add("zlegal_next", c.zlegal_next_weight, *over_steps(
                         lambda step, pred: legal_scores(held_fixed(head, pred), by_step[id(step)], with_scores)))
                 if c.zlegal_masked_weight > 0:
-                    add("zlegal_masked", c.zlegal_masked_weight,
+                    add("zlegal_masked", c.zlegal_masked_weight * masked_scale,
                         *legal_scores(held_fixed(head, whole_pred), now, with_scores))
 
         if self.zthreat_head is not None:
@@ -2015,8 +2045,8 @@ class LabyrinthJEPA(nn.Module):
                 after = {id(step): head.targets(step.threats, step.graphs) for _, step, _, _ in labelled}
                 if online_fit:
                     own = head(whole.z)
-                    add("zthreat_fit", 1.0, *judge(own, now))
-                    charge("full", 1.0, own)
+                    add("zthreat_fit", c.zthreat_fit_weight, *judge(own, now))
+                    charge("full", c.zthreat_fit_weight, own)
                 else:
                     real = torch.cat([target_full.z] + [target_steps[k - 1] for k, _, _, _ in labelled])
                     wanted = [now] + [after[id(step)] for _, step, _, _ in labelled]
@@ -2026,7 +2056,7 @@ class LabyrinthJEPA(nn.Module):
                         lambda step, pred: judge(held_fixed(head, pred), after[id(step)]), labelled))
                 if c.zthreat_masked_weight > 0:
                     from_masked = held_fixed(head, whole_pred)
-                    add("zthreat_masked", c.zthreat_masked_weight, *judge(from_masked, now))
+                    add("zthreat_masked", c.zthreat_masked_weight * masked_scale, *judge(from_masked, now))
                     charge("masked", c.zthreat_masked_weight, from_masked)
 
         # ---- anti-collapse regularization on the online encoder's embeddings ----
@@ -2052,6 +2082,12 @@ class LabyrinthJEPA(nn.Module):
                 for name, out in views:
                     embeddings.append((f"square_mean_{name}", out.squares.mean(1)))
                     scales.append(scales[0])
+            if masked_scale != 1.0 and scales:
+                # The masked board's share comes in with the ramp; the other embeddings make up the rest, so the
+                # regularizer weighs the same in all
+                factors = [masked_scale if name in ("masked", "squares", "square_mean_masked") else 1.0 for name, _ in embeddings]
+                renorm = sum(scales) / max(sum(s * f for s, f in zip(scales, factors)), 1e-12)
+                scales = [s * f * renorm for s, f in zip(scales, factors)]
             terms = []
             # Measured on the current batch only. (A queue of recent embeddings was tried, to give the
             # statistic more samples: the queue's centre lags the encoder, so the cheapest way to lower
