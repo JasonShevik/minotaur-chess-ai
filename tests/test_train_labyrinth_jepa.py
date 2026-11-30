@@ -443,6 +443,74 @@ def test_a_run_can_be_the_first_part_of_a_longer_one():
         assert not late["stopped"] and late["steps"] == 6
 
 
+def test_a_run_can_start_from_another_runs_checkpoint():
+    """
+    start_from: a new run begins at another run's checkpoint, under its own recipe. With the same recipe it is the
+    other run carried on. With a masked view added, every weight and the optimizer's state are taken over by name,
+    the whole-board predictor starts new, and the learning rate is the new recipe's.
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cache = make_cache(tmp)
+        plain = heads_config(mask_weight=0.0, zpred_weight=0.0, decode_masked_weight=0.0, zlegal_masked_weight=0.0,
+                             anticollapse_views="full")
+        settings = dict(total_steps=6, eval_every=0, probe_positions=0, grad_terms_every=0, checkpoint_every=0, snapshot_first=0)
+        whole = tj.train(plain, tiny_run(cache, os.path.join(tmp, "whole"), **settings), log=quiet)
+        tj.train(plain, tiny_run(cache, os.path.join(tmp, "first"), stop_at_step=4, **settings), log=quiet)
+        source = os.path.join(tmp, "first", "last.pt")
+        expected = [h for h in whole["history"] if "loss" in h][4:]
+
+        # the same recipe: the other run carried on, in a folder of its own
+        messages = []
+        same = tj.train(plain, tiny_run(cache, os.path.join(tmp, "same"), start_from=source, **settings), log=messages.append)
+        steps = [h for h in same["history"] if "loss" in h]
+        assert same["steps"] == 6 and [h["step"] for h in steps] == [5, 6]
+        assert all(abs(a["loss"] - b["loss"]) < 1e-4 for a, b in zip(steps, expected)), "the other run, carried on"
+        assert all(abs(a["lr"] - b["lr"]) < 1e-12 and a["momentum"] == b["momentum"] for a, b in zip(steps, expected))
+        assert any("started from" in m and "at step 4" in m for m in messages)
+
+        # a masked view added, at half the learning rate. Stopped at once (stop_at_step = the checkpoint's step),
+        # its own checkpoint shows what was taken over
+        masked = replace(heads_config(), lr=plain.lr / 2)
+        assert masked.uses_masked_view
+        out = os.path.join(tmp, "masked")
+        messages = []
+        began = tj.train(masked, tiny_run(cache, out, start_from=source, stop_at_step=4, **settings), log=messages.append)
+        assert began["stopped"] and began["steps"] == 4
+        assert any("new here: full_predictor" in m for m in messages)
+        old, new = (torch.load(path, weights_only=False) for path in (source, os.path.join(out, "last.pt")))
+        assert new["step"] == 4 and all(torch.equal(value, new["model"][key]) for key, value in old["model"].items())
+        fresh = [key for key in new["model"] if key not in old["model"]]
+        assert fresh and all(key.startswith("full_predictor.") for key in fresh)
+        plain_names, masked_names = ([name for group in tj.trained_parameters(lje.LabyrinthJEPA(recipe)) for name, _ in group]
+                                     for recipe in (plain, masked))
+        was = {plain_names[i]: state for i, state in old["optimizer"]["state"].items()}
+        now = {masked_names[i]: state for i, state in new["optimizer"]["state"].items()}
+        assert was and set(now) == set(was), "the running averages of every parameter that had them, and no others"
+        assert all(torch.equal(was[name][key], now[name][key]) for name in was for key in ("step", "exp_avg", "exp_avg_sq"))
+        assert not any(name.startswith("full_predictor.") for name in now)
+        assert all(group["lr"] <= masked.lr for group in new["optimizer"]["param_groups"])
+
+        # the same command again carries on from its own checkpoint, with the masked losses and the halved rate
+        rest = tj.train(masked, tiny_run(cache, out, start_from=source, **settings), log=quiet)
+        steps = [h for h in rest["history"] if "loss" in h]
+        assert rest["steps"] == 6 and [h["step"] for h in steps] == [5, 6]
+        assert all(h["loss_mask"] > 0 for h in steps)
+        assert all(abs(a["lr"] - b["lr"] / 2) < 1e-12 for a, b in zip(steps, expected))
+
+        # the other way round: a part only the other run had is left out
+        messages = []
+        back = tj.train(plain, tiny_run(cache, os.path.join(tmp, "back"), start_from=os.path.join(out, "last.pt"), **settings),
+                        log=messages.append)
+        assert back["steps"] == 6 and any("left out: full_predictor" in m for m in messages)
+
+        # another encoder's checkpoint is refused
+        try:
+            tj.train(heads_config(z_dim=32), tiny_run(cache, os.path.join(tmp, "other"), start_from=source, **settings), log=quiet)
+            raise AssertionError("a checkpoint of other sizes must be refused")
+        except ValueError as error:
+            assert "other sizes" in str(error)
+
+
 def test_a_run_with_branches_trains_and_sits_the_one_line_exam():
     """rollout_branches reach the training and validation batches; the exam stays one line of play for every run."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

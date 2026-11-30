@@ -49,7 +49,9 @@ train(model_config, run_config) is one training run:
   * weights-only snapshots at step 0 and at snapshot_first, 2x, 4x, ... steps, at every multiple of
     snapshot_every and at the end, in snapshots/ (probe_labyrinth.py --snapshots probes them all);
   * logs (history.jsonl), last.pt every checkpoint_every steps, at a stop and at the end, best.pt by LiDAR,
-    and resuming from last.pt.
+    and resuming from last.pt;
+  * --start-from CHECKPOINT: a new run that begins at another run's checkpoint, under a recipe that may differ
+    in its losses, masks and learning rate (fine-tuning): see start_from_checkpoint.
 
 tune runs DEHB over build_search_space(): the square stage's and the readout's sizes, z's size, whether to
 unpool and how, the next-position predictor's size, the learning rate, the batch size, SIGReg's weight and
@@ -160,6 +162,8 @@ class RunConfig:
                                                      # part of a longer run, on that run's schedules (total_steps sets
                                                      # the target encoder's and the learning rate's), to carry on later
                                                      # or to compare with the longer run's snapshot at the same step
+    start_from: Optional[str] = None                 # another run's checkpoint (its last.pt) to begin at when this
+                                                     # run's folder has none of its own: see start_from_checkpoint
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -169,18 +173,25 @@ class RunConfig:
 #       Optimizer and schedules
 
 
-def parameter_groups(model: lje.LabyrinthJEPA, weight_decay: float) -> List[Dict[str, Any]]:
-    """Weight decay on weight matrices only: not on biases, norms, or learned tokens and queries."""
+def trained_parameters(model: lje.LabyrinthJEPA) -> Tuple[List[Tuple[str, Any]], List[Tuple[str, Any]]]:
+    """The optimizer's parameters by name, in its order: those with weight decay, then those without."""
     no_decay_names = ("mask_token", "token_type", "registers", "queries", "target_flag", "file_marks")
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         if name.startswith("target.") or not p.requires_grad:
             continue
         if p.ndim < 2 or any(n in name for n in no_decay_names) or "promotion" in name:
-            no_decay.append(p)
+            no_decay.append((name, p))
         else:
-            decay.append(p)
-    return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+            decay.append((name, p))
+    return decay, no_decay
+
+
+def parameter_groups(model: lje.LabyrinthJEPA, weight_decay: float) -> List[Dict[str, Any]]:
+    """Weight decay on weight matrices only: not on biases, norms, or learned tokens and queries."""
+    decay, no_decay = trained_parameters(model)
+    return [{"params": [p for _, p in decay], "weight_decay": weight_decay},
+            {"params": [p for _, p in no_decay], "weight_decay": 0.0}]
 
 
 def lr_factor(step: int, total_steps: int, warmup_steps: int, min_fraction: float) -> float:
@@ -484,6 +495,60 @@ def _save(path: str, model, opt, sched, step: int, best: float, gen: torch.Gener
     os.replace(tmp, path)
 
 
+def start_from_checkpoint(path: str, model: lje.LabyrinthJEPA, opt: torch.optim.Optimizer, sched, gen: torch.Generator,
+                          run: RunConfig, device: torch.device, log: Callable[[str], None]) -> int:
+    """
+    Begin a run at another run's checkpoint (its last.pt), under this run's recipe: fine-tuning. Returns the step.
+
+    Taken from the checkpoint: every weight both recipes have (the encoder, the target encoder, the predictors and
+    heads they share), the optimizer's running averages for those weights, the step and the random generator. With
+    the same recipe this is the other run carried on; with a different one, only what the recipe changes differs.
+      * A part only this run's recipe has (the whole-board predictor when the other run had no masked view) starts
+        as a new run's would, with no running averages. A part only the other run had is left out.
+      * The learning rate, the weight decay and the loss weights are this run's. The schedules (learning rate,
+        target momentum, curricula) are read at the checkpoint's step with this run's total_steps: give the other
+        run's --steps to stay on its schedules. There is no second warm-up.
+      * The two encoders must be the same shape: a weight of another size is an error, not a part to start anew.
+    """
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    saved, own = ckpt["model"], model.state_dict()
+    wrong = [key for key in saved if key in own and own[key].shape != saved[key].shape]
+    if wrong:
+        raise ValueError(f"{path} was trained with other sizes ({len(wrong)} weights, e.g. {wrong[0]}): a run can only "
+                         f"start from a checkpoint of the same encoder")
+    new = sorted({key.split(".")[0] for key in own if key not in saved})
+    left = sorted({key.split(".")[0] for key in saved if key not in own})
+    model.load_state_dict({key: value for key, value in saved.items() if key in own}, strict=False)
+
+    # The optimizer's state is kept by position; the other recipe's parameters, in its order, give the names
+    other = lje.LabyrinthJEPA(lje.JEPAConfig.from_dict(ckpt["jepa_config"]))
+    other_groups = [[name for name, _ in group] for group in trained_parameters(other)]
+    del other
+    kept = ckpt["optimizer"]
+    if [len(g["params"]) for g in kept["param_groups"]] != [len(group) for group in other_groups]:
+        raise ValueError(f"{path}: its optimizer does not hold the parameters its recipe builds")
+    other_names = [name for group in other_groups for name in group]
+    state = opt.state_dict()
+    position = {name: i for i, name in enumerate(name for group in trained_parameters(model) for name, _ in group)}
+    carried = 0
+    for i, name in enumerate(other_names):
+        if name in position and i in kept["state"]:
+            state["state"][position[name]] = kept["state"][i]
+            carried += 1
+    opt.load_state_dict(state)                      # (this run's learning rate and weight decay stay as built)
+    step = int(ckpt["step"])
+    sched.last_epoch = step
+    rates = [base * lr_factor(step, run.total_steps, run.warmup_steps, run.min_lr_fraction) for base in sched.base_lrs]
+    for group, rate in zip(opt.param_groups, rates):
+        group["lr"] = rate
+    sched._last_lr = rates
+    gen.set_state(ckpt["generator"].cpu())
+    log(f"started from {path} at step {step}: {len(saved) - sum(key not in own for key in saved)} weights and the "
+        f"optimizer's state for {carried} of {len(position)} parameters taken over"
+        + (f"; new here: {', '.join(new)}" if new else "") + (f"; left out: {', '.join(left)}" if left else ""))
+    return step
+
+
 def snapshot_due(step: int, first: int) -> bool:
     """Snapshots at step 0 and at first, 2 * first, 4 * first, ...: dense early, where most changes, few in all."""
     if first <= 0 or (step and step % first):
@@ -538,6 +603,7 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
     gen = torch.Generator(device=device).manual_seed(run.seed + 1)
     step, best_lidar = 0, -math.inf
     history: List[Dict[str, Any]] = []
+    resumed = False
 
     paths = {}
     if run.out_dir:
@@ -554,6 +620,9 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
             gen.set_state(ckpt["generator"].cpu())     # (loaded onto the run's device with the rest; a state is kept on the CPU)
             step, best_lidar = ckpt["step"], ckpt["best_lidar"]
             log(f"resumed from {paths['last.pt']} at step {step}")
+            resumed = True
+    if run.start_from and not resumed:
+        step = start_from_checkpoint(run.start_from, model, opt, sched, gen, run, device, log)
 
     def record(entry: Dict[str, Any]) -> None:
         history.append(entry)
@@ -1342,6 +1411,10 @@ def main() -> None:
     t.add_argument("--stop-at", type=int, default=None,
                    help="save and close at this step (before --steps): the first part of a longer run, on that run's "
                         "schedules; the same command with a later --stop-at, or none, carries on")
+    t.add_argument("--start-from", default=None,
+                   help="another run's last.pt to begin at, under this run's recipe (fine-tuning): its weights, optimizer "
+                        "state and step; give that run's --steps to stay on its schedules. Used only while --out has "
+                        "no checkpoint of its own, so the same command carries on after a stop")
     t.add_argument("--exam", action="store_true",
                    help="every evaluation also sits the exam: the heads' losses with the whole rollout and every "
                         "threat ply at full weight, whatever the curricula have reached")
@@ -1391,6 +1464,7 @@ def main() -> None:
                       min_lr_fraction=args.min_lr_fraction,
                       warmup_steps=args.warmup_steps or how.get("warmup_steps") or RunConfig.warmup_steps,
                       checkpoint_every=args.checkpoint_every, resume=not args.no_resume, stop_at_step=args.stop_at,
+                      start_from=args.start_from,
                       exam=args.exam, eager_rollouts=args.eager_rollouts,
                       probe_db=args.probe_db, probe_puzzles=args.probe_puzzles,
                       probe_positions=args.probe_positions,
