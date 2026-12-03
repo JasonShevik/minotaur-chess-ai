@@ -495,6 +495,11 @@ def _save(path: str, model, opt, sched, step: int, best: float, gen: torch.Gener
     os.replace(tmp, path)
 
 
+# Weights that are a table with one row per rollout step (row k: the k-th move ahead). A run that starts from a
+# checkpoint with another rollout length takes the rows both have.
+STEP_TABLES = ("next_predictor.step.weight",)
+
+
 def start_from_checkpoint(path: str, model: lje.LabyrinthJEPA, opt: torch.optim.Optimizer, sched, gen: torch.Generator,
                           run: RunConfig, device: torch.device, log: Callable[[str], None]) -> int:
     """
@@ -509,9 +514,18 @@ def start_from_checkpoint(path: str, model: lje.LabyrinthJEPA, opt: torch.optim.
         target momentum, curricula) are read at the checkpoint's step with this run's total_steps: give the other
         run's --steps to stay on its schedules. There is no second warm-up.
       * The two encoders must be the same shape: a weight of another size is an error, not a part to start anew.
+        The one exception is the rollout's table of steps (STEP_TABLES) when the rollout lengths differ: the rows
+        both have are taken over, a longer rollout's further rows start new.
     """
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    saved, own = ckpt["model"], model.state_dict()
+    saved, own = dict(ckpt["model"]), model.state_dict()
+    rows_kept: Dict[str, int] = {}
+    for key in STEP_TABLES:
+        if key in saved and key in own and saved[key].shape != own[key].shape and saved[key].shape[1:] == own[key].shape[1:]:
+            rows_kept[key] = min(saved[key].size(0), own[key].size(0))
+            table = own[key].clone()
+            table[:rows_kept[key]] = saved[key][:rows_kept[key]]
+            saved[key] = table
     wrong = [key for key in saved if key in own and own[key].shape != saved[key].shape]
     if wrong:
         raise ValueError(f"{path} was trained with other sizes ({len(wrong)} weights, e.g. {wrong[0]}): a run can only "
@@ -533,7 +547,14 @@ def start_from_checkpoint(path: str, model: lje.LabyrinthJEPA, opt: torch.optim.
     carried = 0
     for i, name in enumerate(other_names):
         if name in position and i in kept["state"]:
-            state["state"][position[name]] = kept["state"][i]
+            entry = kept["state"][i]
+            if name in rows_kept:                   # the running averages of the rows that were taken over
+                entry = dict(entry)
+                for key in ("exp_avg", "exp_avg_sq"):
+                    averages = torch.zeros_like(own[name])
+                    averages[:rows_kept[name]] = entry[key][:rows_kept[name]]
+                    entry[key] = averages
+            state["state"][position[name]] = entry
             carried += 1
     opt.load_state_dict(state)                      # (this run's learning rate and weight decay stay as built)
     step = int(ckpt["step"])
@@ -545,7 +566,8 @@ def start_from_checkpoint(path: str, model: lje.LabyrinthJEPA, opt: torch.optim.
     gen.set_state(ckpt["generator"].cpu())
     log(f"started from {path} at step {step}: {len(saved) - sum(key not in own for key in saved)} weights and the "
         f"optimizer's state for {carried} of {len(position)} parameters taken over"
-        + (f"; new here: {', '.join(new)}" if new else "") + (f"; left out: {', '.join(left)}" if left else ""))
+        + (f"; new here: {', '.join(new)}" if new else "") + (f"; left out: {', '.join(left)}" if left else "")
+        + "".join(f"; {key}: the first {rows} rows" for key, rows in rows_kept.items()))
     return step
 
 

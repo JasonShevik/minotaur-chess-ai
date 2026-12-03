@@ -503,6 +503,20 @@ def test_a_run_can_start_from_another_runs_checkpoint():
                         log=messages.append)
         assert back["steps"] == 6 and any("left out: full_predictor" in m for m in messages)
 
+        # another rollout length: the table of rollout steps keeps the rows both have (here steps 0 to 2 of 0 to 3)
+        shorter = replace(plain, rollout_max_steps=2)
+        messages = []
+        short = tj.train(shorter, tiny_run(cache, os.path.join(tmp, "short"), start_from=source, stop_at_step=4, **settings),
+                         log=messages.append)
+        assert short["stopped"] and any("next_predictor.step.weight: the first 3 rows" in m for m in messages)
+        cut = torch.load(os.path.join(tmp, "short", "last.pt"), weights_only=False)
+        table, whole_table = cut["model"]["next_predictor.step.weight"], old["model"]["next_predictor.step.weight"]
+        assert table.shape[0] == 3 and whole_table.shape[0] == 4 and torch.equal(table, whole_table[:3])
+        short_names = [name for group in tj.trained_parameters(lje.LabyrinthJEPA(shorter)) for name, _ in group]
+        at = short_names.index("next_predictor.step.weight")
+        assert torch.equal(cut["optimizer"]["state"][at]["exp_avg"], was["next_predictor.step.weight"]["exp_avg"][:3])
+        assert tj.train(shorter, tiny_run(cache, os.path.join(tmp, "short"), start_from=source, **settings), log=quiet)["steps"] == 6
+
         # another encoder's checkpoint is refused
         try:
             tj.train(heads_config(z_dim=32), tiny_run(cache, os.path.join(tmp, "other"), start_from=source, **settings), log=quiet)
