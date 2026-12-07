@@ -1053,8 +1053,8 @@ SEARCH_DIMENSIONS: Tuple[Tuple[str, str, Any, Optional[Tuple[str, Any]]], ...] =
     ("sigreg_weight", "log", (0.002, 0.05), None),
     ("rollout_curriculum", "float", (0.0, 0.8), None),
     ("threat_curriculum", "float", (0.0, 0.5), None),
-    # random trees (only for a recipe that has them: rollout_tree above 0): how often a tree forks. 0: every
-    # sample one line of rollout_tree plies (tall); 1: a fork at every position (wide)
+    # random trees (only for a recipe that has them: rollout_tree above 0): how often a tree branches. 0: every
+    # sample one line of rollout_tree plies (tall); 1: rollout_tree different first moves (wide)
     ("rollout_branch_probability", "float", (0.0, 1.0), ("rollout_tree", _positive)),
 )
 # The search's own settings (not JEPAConfig fields):

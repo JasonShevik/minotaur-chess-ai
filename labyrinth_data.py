@@ -29,8 +29,9 @@ DataLoader worker processes so the GPU never waits.
           * optionally (branches) other lines of play from the same position, each with a first move of its
             own and random moves after it: a tree of positions to predict instead of one path,
           * or, in place of all three (tree: a RolloutTree), a random tree of positions of its own: grown one
-            position at a time, each either a ply further along the current line or the start of a new line
-            from a position the tree already has, so samples range from one long line to many short ones,
+            position at a time, each either a ply further along the current line or another move from a
+            position the tree has already moved on from, so samples range from one long line to nothing but
+            different first moves,
           * the position's legal moves, as from/to square pairs of its graph: labels the rules give, for
             heads graded against the board itself instead of against the target encoder,
           * optionally (threats: a ThreatLabels) the position's legal-threat labels, and those of the positions
@@ -767,16 +768,20 @@ class RolloutTree:
     A random tree of positions for each sample to predict, in place of one line of play (build_sample's `tree`).
     It grows one position at a time, up to `positions` of them. The first is one move from the starting position.
     Every one after it either goes one ply on from the position added last, or (with the sample's branch
-    probability) starts a new line of play: from one of the tree's other positions, the starting position among
-    them, each as likely as the next, with a move nothing else was played with from there. No position lies more
-    than max_depth plies from the start: a line that long is not continued, the next position starts a new line.
-    So branch_probability 0 gives one line of `positions` plies (a tall tree), and 1 a tree that forks at every
-    position (a wide one, three or four plies deep for ten positions).
+    probability) BRANCHES: it is another move from a position a move was already played from (the starting
+    position among them, each as likely as the next), a move nothing else was played with from there. So a
+    branch always starts a new line of play, and a tree has one line more than it has branches: 1 + 9 times the
+    probability, on average, for ten positions. branch_probability 0 gives one line of `positions` plies (the
+    tallest tree), and 1 nothing but different first moves from the starting position (the widest).
+    Where the rule cannot be followed: no position lies more than max_depth plies from the start, and a line that
+    long (or one whose game is over) is not continued: the next position branches. When no position already moved
+    from has a move left (the starting position of a wide tree with few legal moves), the end of one of the
+    lines, any as likely as the next, goes one ply on, and later branches can start there too.
 
     per_sample: every sample draws its own branch probability, from a Beta distribution whose mean is
-    branch_probability (Beta(2p, 2(1 - p)): at 0.5 it is even between 0 and 1, so about as many samples fork
-    never as fork at every position or any number of times between; nearer 0 most samples are single lines and
-    a few are bushy). False: every sample uses the number itself.
+    branch_probability (Beta(2p, 2(1 - p)): at 0.5 it is even between 0 and 1, so a tree is about as likely to
+    have one line as ten or any number between; nearer 0 most samples are single lines and a few are bushy).
+    False: every sample uses the number itself.
     """
     positions: int
     max_depth: int
@@ -790,7 +795,7 @@ class RolloutTree:
             raise ValueError("branch_probability must be between 0 and 1")
 
     def probability(self, rng: random.Random) -> float:
-        """One sample's chance, at each position, of starting a new line."""
+        """One sample's chance, at each position, of branching."""
         p = self.branch_probability
         if not self.per_sample or p <= 0.0 or p >= 1.0:
             return p
@@ -799,12 +804,13 @@ class RolloutTree:
 
 class _TreeNode:
     """A position of a tree being grown: its board, what can still be played from it, and where it sits."""
-    __slots__ = ("board", "rooks", "free", "depth", "line", "step")
+    __slots__ = ("board", "rooks", "free", "depth", "line", "step", "moved")
 
     def __init__(self, board, rooks, free, depth: int, line: int, step: Optional[NextPosition]):
         self.board, self.rooks = board, rooks
         self.free = free           # the legal moves not yet played from it (None: not listed yet)
         self.depth, self.line, self.step = depth, line, step
+        self.moved = False         # whether a move was played from it: if not, it is the end of its line
 
 
 def legal_codes(board: chess.Board, moves: Optional[Sequence[chess.Move]] = None) -> List[int]:
@@ -923,21 +929,24 @@ def build_sample(fen: str, rng: random.Random, mask_config: MaskConfig = MaskCon
         for _ in range(tree.positions):
             fork = len(nodes) > 1 and rng.random() < chance
             source = tip if not fork and open_(tip) else None
-            if source is None:                         # a new line (also when the current one cannot go on) ...
-                others = [node for node in nodes if node is not tip and open_(node)]
-                source = rng.choice(others) if others else tip if open_(tip) else None   # ... or on, when nothing else can
+            if source is None:                         # a branch (also when the current line cannot go on): another
+                pool = [node for node in nodes if node.moved and open_(node)]   # move from a position moved from ...
+                if not pool:                           # ... or, when none has a move left, the end of a line goes on
+                    pool = [node for node in nodes if not node.moved and open_(node)]
+                source = rng.choice(pool) if pool else None
             if source is None:
                 break                                  # every game in the tree is over, or every line at full depth
             move = source.free.pop(rng.randrange(len(source.free)))
             k = source.depth + 1
             step, after, after_rooks, after_moves = play(source.board, move, source.rooks, k, labelled=False,
                                                          built=k <= rollout_steps)
-            if source is tip and source.depth > 0:
+            if source.depth > 0 and not source.moved:  # the end of a line: the line goes on
                 line = source.line
-            else:
+            else:                                      # a position already moved from, or the starting one: a new line
                 line = len(grown)
                 grown.append([])
                 left.append((source.line, source.depth))
+            source.moved = True
             node = _TreeNode(after, after_rooks, after_moves, k, line, step)
             grown[line].append(node)
             nodes.append(node)

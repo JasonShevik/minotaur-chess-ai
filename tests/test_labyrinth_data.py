@@ -603,7 +603,12 @@ def test_random_trees_grow_are_cut_and_are_labelled_as_told():
             boards_at[id(m)] = current
         return nodes
 
-    shapes = {}
+    def ends(sample):
+        """How many lines of play the tree has: its positions nothing was played from."""
+        nodes = tree_of(sample)
+        return len(nodes) - len({id(before) for _, _, before in nodes if before is not None})
+
+    shapes, grown = {}, {}
     for chance, per_sample in ((0.0, True), (0.5, True), (0.5, False), (1.0, True)):
         tree = ld.RolloutTree(10, 10, chance, per_sample)
         samples = [ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree) for i, f in enumerate(fens)]
@@ -614,16 +619,32 @@ def test_random_trees_grow_are_cut_and_are_labelled_as_told():
             assert len(nodes) == 10 and s.siblings == [], "ten positions, whatever the shape"
             assert torch.equal(s.mask, p.mask), "the mask is drawn first: the same as without a tree"
             assert [m.move for _, m, _ in tree_of(a)] == [m.move for _, m, _ in nodes] and a.forks == s.forks, "reproducible"
+            assert 1 + len(s.branches) == ends(s), "a line of the sample is a line of play: it ends where the tree does"
         shapes[chance, per_sample] = [(1 + len(s.branches), max(plies for plies, _, _ in tree_of(s))) for s in samples]
-    assert all(shape == (1, 10) for shape in shapes[0.0, True]), "never a new line: one line of ten plies"
-    assert all(lines == 10 and deepest < 10 for lines, deepest in shapes[1.0, True]), "always a new line: ten lines of one position"
+        grown[chance, per_sample] = samples
+    assert all(shape == (1, 10) for shape in shapes[0.0, True]), "never a branch: one line of ten plies"
+    # always a branch: nothing but different first moves from the starting position, for as long as it has any
+    firsts = []
+    for s, board in zip(grown[1.0, True], boards):
+        nodes = tree_of(s)
+        firsts.append(sum(1 for plies, _, _ in nodes if plies == 1))
+        assert firsts[-1] == min(10, board.legal_moves.count()), "every first move before any second one"
+        if firsts[-1] == 10:
+            assert all(plies == 1 for plies, _, _ in nodes) and s.forks == [(0, 0)] * 9 and len(s.rollout) == 1
+    assert firsts.count(10) >= 8
+    # ... and when it has no more (the position with two legal moves), the end of a line goes on and the
+    # branches start there: both first moves, then eight different replies to one of them
+    two = tree_of(grown[1.0, True][-1])
+    assert firsts[-1] == 2 and sum(1 for plies, _, _ in two if plies == 2) == 8
+    assert len({id(before) for plies, _, before in two if plies == 2}) == 1
     mixed = shapes[0.5, True]
     assert len({lines for lines, _ in mixed}) >= 4 and min(d for _, d in mixed) < max(d for _, d in mixed), \
         "a sample's own chance: tall and wide trees side by side"
     spread = lambda shape: max(lines for lines, _ in shape) - min(lines for lines, _ in shape)
     assert spread(shapes[0.5, False]) < spread(mixed), "one chance for every sample: trees more alike"
-    # lines fork below the starting position too (branches within branches)
-    assert any(plies > 0 for s in samples for _, plies in s.forks)
+    # lines branch below the starting position too (branches within branches), and one line more than branches
+    assert any(plies > 0 for s in grown[0.5, True] for _, plies in s.forks)
+    assert any(plies == 0 for s in grown[0.5, True] for _, plies in s.forks)
     # no position deeper than the tree allows: the line stops there and the next position starts another
     capped = ld.RolloutTree(10, 3, 0.0)
     for i, f in enumerate(fens):

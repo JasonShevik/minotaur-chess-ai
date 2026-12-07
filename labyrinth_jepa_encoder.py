@@ -29,7 +29,7 @@ answers the predictors are graded against. Two predictors give the training sign
                      random moves after it for the number of plies given: a tree of positions to predict
                      (the legal-threat head judges only the rollout's own, unless zthreat_branches).
                      rollout_tree > 0 makes each sample's positions a random tree instead, of that many
-                     positions: tall (one line) to wide (a fork at every position) by
+                     positions: tall (one line) to wide (nothing but different first moves) by
                      rollout_branch_probability; the legal-threat head judges zthreat_tree_labels of the
                      positions within its plies of the start.
     whole board      (zpred_weight > 0) From z of the masked board, predict the target encoder's z of
@@ -443,14 +443,15 @@ class JEPAConfig:
                                      # of the same number). (4-ply rollout, branches (3, 3): ten positions a sample)
     rollout_tree: int = 0            # above 0: every sample's positions to predict are a random TREE of this many
                                      # instead (ld.RolloutTree), in place of the rollout, siblings and branches. It
-                                     # grows a position at a time: a ply on from the last one, or a new line from
-                                     # another of its positions (the starting one included). No position is deeper
+                                     # grows a position at a time: a ply on from the last one, or another move from
+                                     # a position already moved from (the starting one included). No position is deeper
                                      # than rollout_max_steps; the curriculum cuts the trees by depth as it does
                                      # rollouts. Every predicted position then counts the same in the losses
                                      # (losses' per_position), whatever its depth holds in a batch
-    rollout_branch_probability: float = 0.5  # (trees) the chance, at each position, of starting a new line instead
-                                     # of going on with the current one: 0 is one line of rollout_tree plies (tall),
-                                     # 1 forks at every position (wide)
+    rollout_branch_probability: float = 0.5  # (trees) the chance, at each position, of branching (another move from
+                                     # a position already moved from) instead of going on with the current line: a
+                                     # tree of ten has 1 + 9 times this many lines on average. 0 is one line of
+                                     # rollout_tree plies (tall), 1 is rollout_tree different first moves (wide)
     rollout_branch_per_sample: bool = True   # (trees) each sample draws its own chance, from a Beta distribution with
                                      # rollout_branch_probability as its mean, so one batch holds tall and wide
                                      # trees alike; False: every sample uses that number itself
