@@ -55,7 +55,8 @@ train(model_config, run_config) is one training run:
 
 tune runs DEHB over build_search_space(): the square stage's and the readout's sizes, z's size, whether to
 unpool and how, the next-position predictor's size, the learning rate, the batch size, SIGReg's weight and
-how fast the two curricula go (SEARCH_DIMENSIONS). Each evaluation trains from scratch on `fidelity`
+how fast the two curricula go, and for a recipe with random trees (rollout_tree) how often a tree forks: tall
+against wide (SEARCH_DIMENSIONS). Each evaluation trains from scratch on `fidelity`
 thousand positions, at a constant learning rate after the warm-up, and reports its exam loss (lower is
 better): the loss terms graded against the board and the rules, measured the same way for every run. Not
 LiDAR, which went the other way from everything else we measured, and not the whole training loss: its
@@ -238,7 +239,8 @@ def evaluate(model: lje.LabyrinthJEPA, eval_fens: List[str], val_loader: Optiona
         sums: Dict[str, float] = {"val_loss_mask": 0.0, "val_loss_next": 0.0}
         n = 0
         for batch in val_loader:
-            out = model.losses(batch.to(device), rng=gen, rollout_weights=rollout_weights, threat_weights=threat_weights)
+            out = model.losses(batch.to(device), rng=gen, rollout_weights=rollout_weights, threat_weights=threat_weights,
+                               per_position=model.config.rollout_tree > 0)
             sums["val_loss_mask"] += float(out.mask)
             sums["val_loss_next"] += float(out.next)
             for key, value in out.stats.items():       # the optional predictors' and heads' losses and scores
@@ -367,7 +369,7 @@ def threat_labels(config: lje.JEPAConfig, run: RunConfig, batch_size: int,
     on_steps = config.zthreat_next_weight > 0 or (config.zthreat_judges_predictions and config.zhead_fit == "target")
     source = ld.ThreatLabels(config.zthreat_plies, run.threat_db, compute=run.threat_compute,
                              rollout_steps=config.zthreat_rollout_steps if on_steps else 0,
-                             branches=config.zthreat_branches)
+                             branches=config.zthreat_branches, tree_labels=config.zthreat_tree_labels)
     if source.connection is None and not source.searches:
         raise ValueError(f"the legal-threat head needs labels: there is no labels database at {run.threat_db!r} "
                          f"(reach_labeler.py makes one; --threat-db says where it is) and the compiled search "
@@ -660,7 +662,7 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
     loader = ld.JEPALoader(run.cache_dir, "train", batch_size, num_workers=run.num_workers,
                            mask_config=config.mask_config(), seed=run.seed, indices=indices,
                            pin_memory=device.type == "cuda", drop_last=True, siblings=config.rollout_siblings,
-                           branches=config.rollout_branches,
+                           branches=config.rollout_branches, tree=config.rollout_tree_spec(),
                            threats=threats, compact=run.compact_batches, prefetch_factor=run.prefetch_factor)
     if len(loader) == 0:
         raise ValueError(f"the training set ({len(loader.dataset)} positions) is smaller than one batch ({batch_size})")
@@ -670,12 +672,13 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
     n_val = len(val_rows)
     val_loader = ld.JEPALoader(run.cache_dir, "val", batch_size, num_workers=0, mask_config=config.mask_config(),
                                seed=run.seed + 1, shuffle=False, indices=val_rows,
-                               siblings=config.rollout_siblings, branches=config.rollout_branches, threats=threats,
+                               siblings=config.rollout_siblings, branches=config.rollout_branches,
+                               tree=config.rollout_tree_spec(), threats=threats,
                                compact=run.compact_batches) if n_val else None
     exam_loader = None
     if run.exam:
         # The same positions, masks and moves for every run, whatever its seed, batch size and mask settings
-        # (one line of play each: no sibling moves or branches, so runs with and without them sit the same exam)
+        # (one line of play each: no sibling moves, branches or trees, so runs with and without them sit the same exam)
         exam_rows = random.Random(EVAL_SUBSET_SEED).sample(range(len(val_dataset)), min(run.exam_positions, len(val_dataset)))
         exam_loader = ld.JEPALoader(run.cache_dir, "val", run.exam_batch_size, num_workers=run.exam_workers,
                                     mask_config=ld.MaskConfig(), seed=EXAM_SEED, shuffle=False, indices=exam_rows,
@@ -800,7 +803,7 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
         logged = (step + 1) % run.log_every == 0 or step + 1 == run.total_steps
         masked_scale = lje.masked_schedule(config, step * batch_size)
         out = model.losses(batch, rng=gen, rollout_weights=rollout_weights, threat_weights=threat_weights,
-                           with_scores=logged, masked_scale=masked_scale)
+                           with_scores=logged, masked_scale=masked_scale, per_position=config.rollout_tree > 0)
         opt.zero_grad(set_to_none=True)
         if not torch.isfinite(out.total):
             skips += 1
@@ -1012,7 +1015,12 @@ def _evaluate_job(folder: str) -> int:
     return 0
 
 
-# What the search varies: (name, kind, values, None or (the setting it depends on, the value that needs)).
+def _positive(value: Any) -> bool:
+    return value is not None and value > 0
+
+
+# What the search varies: (name, kind, values, None or (the setting it depends on, the value that needs: a
+# value, or a test of the value such as _positive)).
 # kind "choice": one of the listed values (numbers in rising order, so neighbours in the search are neighbours
 # in size); "log" / "float": a number between the two, on a log or a plain scale. A name that is a JEPAConfig
 # field goes into the configuration as it is; the others (SEARCH_ONLY) are the search's own, resolved by
@@ -1045,6 +1053,9 @@ SEARCH_DIMENSIONS: Tuple[Tuple[str, str, Any, Optional[Tuple[str, Any]]], ...] =
     ("sigreg_weight", "log", (0.002, 0.05), None),
     ("rollout_curriculum", "float", (0.0, 0.8), None),
     ("threat_curriculum", "float", (0.0, 0.5), None),
+    # random trees (only for a recipe that has them: rollout_tree above 0): how often a tree forks. 0: every
+    # sample one line of rollout_tree plies (tall); 1: a fork at every position (wide)
+    ("rollout_branch_probability", "float", (0.0, 1.0), ("rollout_tree", _positive)),
 )
 # The search's own settings (not JEPAConfig fields):
 #   batch_size           positions a step. Every evaluation gets the same number of POSITIONS, so a smaller batch
@@ -1063,20 +1074,32 @@ FAILED = 1e3                    # the exam loss given to a configuration that do
 UNPOOL_MAX_BATCH = {1: 128, 2: 64, 3: 32}
 
 
+def _applies(condition: Tuple[str, Any], value: Any) -> bool:
+    """Whether a search dimension's condition holds when the setting it depends on has this value."""
+    return condition[1](value) if callable(condition[1]) else value == condition[1]
+
+
 def build_search_space(seed: int = 0, fixed: Optional[Dict[str, Any]] = None):
     """
     The DEHB search space: SEARCH_DIMENSIONS without the settings `fixed` gives a value for. A setting that
     only applies under one value of another (unpool_layers under token_variant "unpool") is left out when
-    the other is fixed to something else, and kept unconditionally when it is fixed to that value.
+    the other is fixed to something else, and kept unconditionally when it is fixed to that value. When the
+    other is neither searched nor fixed, it has the configuration's default: rollout_branch_probability is
+    there only when `fixed` switches the random trees on (rollout_tree above 0).
     """
     import ConfigSpace as CS
     fixed = fixed or {}
     cs = CS.ConfigurationSpace(seed=seed)
     kept: Dict[str, Tuple[Any, Optional[Tuple[str, Any]]]] = {}
+    searched = {name for name, _, _, _ in SEARCH_DIMENSIONS}
+    defaults = lje.JEPAConfig().to_dict()
     for name, kind, values, condition in SEARCH_DIMENSIONS:
         if name in fixed:
             continue
-        if condition is not None and condition[0] in fixed and fixed[condition[0]] != condition[1]:
+        if condition is not None and condition[0] in fixed and not _applies(condition, fixed[condition[0]]):
+            continue
+        if condition is not None and condition[0] not in fixed and condition[0] not in searched \
+                and not _applies(condition, defaults[condition[0]]):
             continue
         if kind == "choice":
             hp = CS.CategoricalHyperparameter(name, choices=list(values))
@@ -1114,7 +1137,8 @@ def resolve_search(point: Dict[str, Any], positions: int,
     for name, _, _, condition in SEARCH_DIMENSIONS:
         # a setting that only applies under another's value (a fixed unpool_dim, say) is left at its default
         # where it does not apply: the configuration is then valid whichever way the other went
-        if condition is not None and name in values and lje.JEPAConfig.from_dict(values).to_dict()[condition[0]] != condition[1]:
+        if condition is not None and name in values \
+                and not _applies(condition, lje.JEPAConfig.from_dict(values).to_dict()[condition[0]]):
             del values[name]
     base = lje.JEPAConfig.from_dict(values)
     batch = int(batch_size or point.get("batch_size") or DEFAULT_BATCH_SIZE[base.token_variant])

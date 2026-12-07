@@ -28,6 +28,9 @@ DataLoader worker processes so the GPU never waits.
             they lead to: several different moves to predict from one board,
           * optionally (branches) other lines of play from the same position, each with a first move of its
             own and random moves after it: a tree of positions to predict instead of one path,
+          * or, in place of all three (tree: a RolloutTree), a random tree of positions of its own: grown one
+            position at a time, each either a ply further along the current line or the start of a new line
+            from a position the tree already has, so samples range from one long line to many short ones,
           * the position's legal moves, as from/to square pairs of its graph: labels the rules give, for
             heads graded against the board itself instead of against the target encoder,
           * optionally (threats: a ThreatLabels) the position's legal-threat labels, and those of the positions
@@ -577,15 +580,22 @@ class ThreatLabels:
     branches: whether the positions on a sample's other branches (build_sample's `branches`) get labels as well,
     to the same depth; without it they go unlabelled and ungraded, and a sample costs the same searches as
     without branches.
+    tree_labels: for a sample that is a random tree (build_sample's `tree`), how many of the tree's positions
+    within rollout_steps plies of the start get a label, drawn evenly among them; the others go unlabelled and
+    ungraded. -1: all of them. Each label past what the database holds is a search, so this is what a tree costs:
+    3 is the cost of one line of play labelled to 3 plies.
     It can be pickled: each loader worker opens the database for itself.
     """
 
     def __init__(self, plies: int, db_path: Optional[str] = None, compute: bool = True, rollout_steps: int = 2,
-                 branches: bool = False):
+                 branches: bool = False, tree_labels: int = -1):
         if plies < 0 or rollout_steps < 0:
             raise ValueError("need plies >= 0 and rollout_steps >= 0")
+        if tree_labels < -1:
+            raise ValueError("tree_labels must be -1 (every position in the window) or a number of positions")
         self.plies, self.db_path, self.compute, self.rollout_steps = int(plies), db_path, bool(compute), int(rollout_steps)
         self.branches = bool(branches)
+        self.tree_labels = int(tree_labels)
         self._conn: Optional[sqlite3.Connection] = None
         self._looked = False
 
@@ -736,11 +746,65 @@ class JEPASample:
     threats: Optional[PositionThreats] = None        # its legal-threat labels (None: the loader has no ThreatLabels)
     branches: List[List[NextPosition]] = field(default_factory=list)   # other lines of play from the same position:
                                                      # each starts with a first move of its own and goes on from there
+    forks: List[Tuple[int, int]] = field(default_factory=list)   # where each branch leaves the tree, as (line, plies):
+                                                     # the position `plies` plies from the start on that line (0: the
+                                                     # rollout, b + 1: branches[b]); plies 0 is the starting position.
+                                                     # Empty: every branch starts at the starting position
 
     @property
     def next(self) -> Optional[NextPosition]:
         """The first move of the rollout, or None when the position has no legal move."""
         return self.rollout[0] if self.rollout else None
+
+    def starts(self) -> List[int]:
+        """How many plies from the starting position each line of play begins: the rollout, then the branches."""
+        return [0] + ([plies for _, plies in self.forks] if self.forks else [0] * len(self.branches))
+
+
+@dataclass(frozen=True)
+class RolloutTree:
+    """
+    A random tree of positions for each sample to predict, in place of one line of play (build_sample's `tree`).
+    It grows one position at a time, up to `positions` of them. The first is one move from the starting position.
+    Every one after it either goes one ply on from the position added last, or (with the sample's branch
+    probability) starts a new line of play: from one of the tree's other positions, the starting position among
+    them, each as likely as the next, with a move nothing else was played with from there. No position lies more
+    than max_depth plies from the start: a line that long is not continued, the next position starts a new line.
+    So branch_probability 0 gives one line of `positions` plies (a tall tree), and 1 a tree that forks at every
+    position (a wide one, three or four plies deep for ten positions).
+
+    per_sample: every sample draws its own branch probability, from a Beta distribution whose mean is
+    branch_probability (Beta(2p, 2(1 - p)): at 0.5 it is even between 0 and 1, so about as many samples fork
+    never as fork at every position or any number of times between; nearer 0 most samples are single lines and
+    a few are bushy). False: every sample uses the number itself.
+    """
+    positions: int
+    max_depth: int
+    branch_probability: float = 0.5
+    per_sample: bool = True
+
+    def __post_init__(self):
+        if self.positions < 1 or self.max_depth < 1:
+            raise ValueError("a rollout tree needs at least one position and a depth of at least 1")
+        if not 0.0 <= self.branch_probability <= 1.0:
+            raise ValueError("branch_probability must be between 0 and 1")
+
+    def probability(self, rng: random.Random) -> float:
+        """One sample's chance, at each position, of starting a new line."""
+        p = self.branch_probability
+        if not self.per_sample or p <= 0.0 or p >= 1.0:
+            return p
+        return rng.betavariate(2.0 * p, 2.0 * (1.0 - p))
+
+
+class _TreeNode:
+    """A position of a tree being grown: its board, what can still be played from it, and where it sits."""
+    __slots__ = ("board", "rooks", "free", "depth", "line", "step")
+
+    def __init__(self, board, rooks, free, depth: int, line: int, step: Optional[NextPosition]):
+        self.board, self.rooks = board, rooks
+        self.free = free           # the legal moves not yet played from it (None: not listed yet)
+        self.depth, self.line, self.step = depth, line, step
 
 
 def legal_codes(board: chess.Board, moves: Optional[Sequence[chess.Move]] = None) -> List[int]:
@@ -774,7 +838,8 @@ def build_views(fen: str, mask: torch.Tensor) -> Tuple[GraphView, GraphView, che
 def build_sample(fen: str, rng: random.Random, mask_config: MaskConfig = MaskConfig(),
                  mask: Optional[torch.Tensor] = None, rollout_steps: int = 1,
                  target_steps: Optional[Sequence[int]] = None, siblings: int = 1,
-                 threats: Optional[ThreatLabels] = None, branches: Sequence[int] = ()) -> JEPASample:
+                 threats: Optional[ThreatLabels] = None, branches: Sequence[int] = (),
+                 tree: Optional[RolloutTree] = None) -> JEPASample:
     """
     Everything one position contributes to a training step. fen should be normalized (normalize_fen);
     the cache already is. mask: use this mask instead of sampling one. rollout_steps: how many random
@@ -790,11 +855,22 @@ def build_sample(fen: str, rng: random.Random, mask_config: MaskConfig = MaskCon
     fewer branches when the position has too few moves, a shorter one when its game ends). Their positions are
     targets at the same steps as the rollout's. They carry legal-threat labels only when threats.branches is
     set; otherwise they are marked unlabelled, and only the rollout's own positions are graded on threats.
+    tree: the sample's positions to predict are a random tree instead (see RolloutTree), in place of the rollout,
+    the siblings and the branches: its first line of play is returned as the rollout, the others as branches,
+    with `forks` saying where each one leaves the tree. The tree is always grown whole, to tree.max_depth; what
+    lies more than rollout_steps plies from the start is then left out, so a tree cut short by the curriculum
+    is the full tree's upper part. Legal-threat labels: the tree and the positions that get one are chosen
+    first (threats.tree_labels of those within threats.rollout_steps plies of the start, drawn evenly; the
+    others are marked unlabelled), and only then are the labels fetched, the deepest positions first and the
+    starting position last.
 
     The random draws come in a fixed order (mask, then move 1, move 2, ..., then the sibling moves, then the
     branches one after the other), so for a given rng the mask and the rollout's moves are the same whatever
-    rollout_steps, siblings and branches are.
+    rollout_steps, siblings and branches are. (With a tree: mask, the sample's branch probability, the tree
+    position by position, the positions to label; the same whatever rollout_steps is.)
     """
+    if tree is not None and (siblings > 1 or branches):
+        raise ValueError("a random tree takes the place of the sibling moves and the branches: give one or the other")
     if mask is None:
         mask = sample_mask(rng, mask_config)
     full, context, board, rook_squares = build_views(fen, mask)
@@ -805,15 +881,16 @@ def build_sample(fen: str, rng: random.Random, mask_config: MaskConfig = MaskCon
     rollout: List[NextPosition] = []
     targets = None if target_steps is None else set(target_steps)
 
-    def play(current: chess.Board, move: chess.Move, rooks, k: int, labelled: bool = True):
+    def play(current: chess.Board, move: chess.Move, rooks, k: int, labelled: bool = True, built: bool = True):
         """Move k, played from `current`: its NextPosition, the board and the castling rook squares after
         it, and that board's legal moves when the step is a target (else None: not listed yet). labelled
-        False: where the position would get a legal-threat label it is marked as having none."""
+        False: where the position would get a legal-threat label it is marked as having none. built False:
+        the position is no target whatever its step (no graph, no legal moves, no label)."""
         t = cg.move_transition(current, move, rooks)
         after = current.copy(stack=False)
         after.push(move)
         view, after_moves, after_threats = None, None, None
-        if targets is None or k in targets:
+        if built and (targets is None or k in targets):
             view = GraphView.from_edge_lists(*cg.create_filled_chess_graphs(t.next_fen, t.next_castling_rook_squares))
             after_moves = list(after.legal_moves)
             if threats is not None and k <= threats.rollout_steps:
@@ -827,6 +904,63 @@ def build_sample(fen: str, rng: random.Random, mask_config: MaskConfig = MaskCon
     current, current_rooks = board, rook_squares
     first_moves = list(board.legal_moves)
     legal = legal_codes(board, first_moves)
+    if tree is not None:
+        # ---- a random tree: grown whole, cut to rollout_steps plies, then labelled ----
+        chance = tree.probability(rng)
+        nodes = [_TreeNode(board, rook_squares, list(first_moves), 0, 0, None)]     # the starting position first
+        grown: List[List[_TreeNode]] = []              # the tree's lines of play, in the order they were started
+        left: List[Tuple[int, int]] = []               # where each one leaves the tree: (line, plies from the start)
+
+        def open_(node: _TreeNode) -> bool:
+            """Whether another move can be played from the position."""
+            if node.depth >= tree.max_depth:
+                return False
+            if node.free is None:
+                node.free = list(node.board.legal_moves)
+            return bool(node.free)
+
+        tip = nodes[0]
+        for _ in range(tree.positions):
+            fork = len(nodes) > 1 and rng.random() < chance
+            source = tip if not fork and open_(tip) else None
+            if source is None:                         # a new line (also when the current one cannot go on) ...
+                others = [node for node in nodes if node is not tip and open_(node)]
+                source = rng.choice(others) if others else tip if open_(tip) else None   # ... or on, when nothing else can
+            if source is None:
+                break                                  # every game in the tree is over, or every line at full depth
+            move = source.free.pop(rng.randrange(len(source.free)))
+            k = source.depth + 1
+            step, after, after_rooks, after_moves = play(source.board, move, source.rooks, k, labelled=False,
+                                                         built=k <= rollout_steps)
+            if source is tip and source.depth > 0:
+                line = source.line
+            else:
+                line = len(grown)
+                grown.append([])
+                left.append((source.line, source.depth))
+            node = _TreeNode(after, after_rooks, after_moves, k, line, step)
+            grown[line].append(node)
+            nodes.append(node)
+            tip = node
+        if threats is not None:
+            # The positions to label, chosen on the whole tree (so the choice does not depend on rollout_steps);
+            # then the labels, deepest first. One that the cut leaves out keeps its draw and is not searched.
+            window = [node for node in nodes[1:] if node.depth <= threats.rollout_steps
+                      and (targets is None or node.depth in targets)]
+            wanted = threats.tree_labels
+            chosen = window if wanted < 0 or wanted >= len(window) else rng.sample(window, wanted)
+            for node in sorted(chosen, key=lambda node: -node.depth):
+                if node.depth <= rollout_steps:
+                    node.step.threats = threats.of(fen_of(node.board), node.board.turn == chess.WHITE)
+        lines, forks, renumbered = [], [], {}
+        for number, (line, (from_line, plies)) in enumerate(zip(grown, left)):
+            line = [node.step for node in line if node.depth <= rollout_steps]
+            if line:                                   # (a line that starts below the cut is left out whole)
+                renumbered[number] = len(lines)
+                lines.append(line)
+                forks.append((renumbered[from_line] if plies > 0 else 0, plies))
+        own_threats = threats.of(fen, board.turn == chess.WHITE) if threats is not None else None
+        return JEPASample(fen, full, context, mask, lines[0] if lines else [], [], legal, own_threats, lines[1:], forks[1:])
     other_first_moves: List[chess.Move] = []
     moves: Optional[List[chess.Move]] = first_moves
     for k in range(1, rollout_steps + 1):
@@ -968,7 +1102,8 @@ class RolloutStep:
     """
     Move k of the rollouts in a batch, for the B_k positions whose rollout reaches it (B_k shrinks when
     games end). Move 1 may carry more rows after those: the positions' sibling moves (other first moves
-    from the same position, see build_sample), which no later move continues from.
+    from the same position, see build_sample), which no later move continues from. With branches or random
+    trees a step holds every position that many plies from the start, several a sample or none.
       graphs     GraphBatch of the positions after move k (the targets); None when move k is not a target step
       index      [B_k] which of the batch's B positions each row belongs to
       parent     [B_k] the row each one continues from: for move 1 an index into the B positions, for
@@ -1095,17 +1230,25 @@ def collate_jepa(samples: Sequence[JEPASample], compact: bool = False) -> JEPABa
     steps: List[RolloutStep] = []
     # A step's rows: the rollouts' own moves first, then (step 1 only) the sibling moves, then the branches',
     # so the rows a rollout continues from are where they are without siblings and branches. A row is known by
-    # (its sample, its line of play): line 0 is the rollout, 1, 2, ... the branches.
+    # (its sample, its line of play): line 0 is the rollout, 1, 2, ... the branches. A branch that leaves the
+    # tree below the starting position (JEPASample.forks) has its first row at the step after the position it
+    # leaves from, and that row continues from the row of the line it leaves.
     previous: Dict[Tuple[int, int], int] = {}
-    depth = max((max([len(s.rollout)] + [len(line) for line in s.branches]) for s in samples), default=0)
+    starts = [s.starts() for s in samples]
+    depth = max((max([len(s.rollout)] + [start + len(line) for start, line in zip(begin[1:], s.branches)])
+                 for s, begin in zip(samples, starts)), default=0)
     for k in range(depth):
         rows = [(i, 0, s.rollout[k]) for i, s in enumerate(samples) if len(s.rollout) > k]
         if k == 0:
             rows += [(i, -1, m) for i, s in enumerate(samples) for m in s.siblings]
-        rows += [(i, b + 1, line[k]) for i, s in enumerate(samples) for b, line in enumerate(s.branches) if len(line) > k]
+        rows += [(i, b + 1, line[k - starts[i][b + 1]]) for i, s in enumerate(samples) for b, line in enumerate(s.branches)
+                 if 0 <= k - starts[i][b + 1] < len(line)]
         moves = [m for _, _, m in rows]
         index = torch.tensor([i for i, _, _ in rows], dtype=torch.long)
-        parent = index.clone() if k == 0 else torch.tensor([previous[i, line] for i, line, _ in rows], dtype=torch.long)
+        # (a line's first row below the starting position: the row of the line it leaves, one step up)
+        parent = index.clone() if k == 0 else torch.tensor(
+            [previous[i, samples[i].forks[line - 1][0] if line > 0 and k == starts[i][line] else line]
+             for i, line, _ in rows], dtype=torch.long)
         steps.append(RolloutStep(
             graphs=pack([m.view for m in moves]) if moves[0].view is not None else None,
             index=index,
@@ -1155,6 +1298,7 @@ class PositionDataset(Dataset):
         self.rollout_targets: Optional[List[int]] = None     # None: every step is a target
         self.siblings = 1                                     # different first moves per position (build_sample)
         self.branches: Tuple[int, ...] = ()                   # other lines of play per position, by length (build_sample)
+        self.tree: Optional[RolloutTree] = None               # a random tree per position instead (build_sample)
         self.threats: Optional[ThreatLabels] = None           # where legal-threat labels come from (None: no labels)
         self._positions: Optional[np.ndarray] = None
         total = len(np.load(self.path, mmap_mode="r"))
@@ -1185,7 +1329,7 @@ class PositionDataset(Dataset):
     def __getitem__(self, i: int) -> JEPASample:
         return build_sample(self.fen(i), self.rng_for(i), self.mask_config, rollout_steps=self.rollout_steps,
                             target_steps=self.rollout_targets, siblings=self.siblings, threats=self.threats,
-                            branches=self.branches)
+                            branches=self.branches, tree=self.tree)
 
 
 class _EpochShuffle(Sampler):
@@ -1216,6 +1360,8 @@ class JEPALoader:
     each epoch: the order, masks and moves then depend only on (seed, epoch). threats: a ThreatLabels, for
     batches that carry legal-threat labels. compact: the batches' graphs come as CompactGraphs (a fraction of
     the size to hand over and to keep ready; batch.to(device) gives the same batch either way).
+    tree: every position's moves to predict are a random tree (a RolloutTree) instead of a rollout with
+    siblings and branches; set_rollout_steps then says how many plies of each tree the batches keep.
     A loader keeps prefetch_factor batches ready per worker, each held twice with pin_memory (once in the
     workers' shared memory, once pinned): with long rollouts and without compact that is 0.4 GB a batch.
     """
@@ -1224,10 +1370,11 @@ class JEPALoader:
                  mask_config: MaskConfig = MaskConfig(), seed: int = 0, shuffle: bool = True,
                  drop_last: bool = False, indices: Optional[Sequence[int]] = None, pin_memory: bool = False,
                  prefetch_factor: int = 4, siblings: int = 1, threats: Optional[ThreatLabels] = None,
-                 compact: bool = False, branches: Sequence[int] = ()):
+                 compact: bool = False, branches: Sequence[int] = (), tree: Optional[RolloutTree] = None):
         self.dataset = PositionDataset(cache_dir, split, mask_config, seed, indices)
         self.dataset.siblings = int(siblings)
         self.dataset.branches = tuple(int(length) for length in branches)
+        self.dataset.tree = tree
         self.dataset.threats = threats
         self.sampler = _EpochShuffle(self.dataset, shuffle)
         self.loader_kwargs = dict(batch_size=batch_size, sampler=self.sampler, num_workers=num_workers,

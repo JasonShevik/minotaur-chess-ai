@@ -496,6 +496,110 @@ def test_branches_are_predicted_step_by_step_from_their_own_line():
         pass
 
 
+def test_random_trees_are_predicted_along_their_lines_and_weighed_by_position():
+    """
+    rollout_tree: each sample's positions to predict are a random tree. A position's prediction is the one a
+    rollout along its own path from the start gives, wherever its line leaves the tree. With per_position every
+    predicted position counts the same in the losses (the threat head: every labelled one); without it every
+    step does, as before.
+    """
+    cfg = small_config("squares", rollout_max_steps=5, rollout_tree=8, rollout_branch_probability=0.5,
+                       move_encoding="rank_file", zhead_fit="online", decode_next_weight=1.0, zthreat_next_weight=1.0,
+                       zthreat_plies=1, zthreat_rollout_steps=2, zthreat_tree_labels=2, zthreat_dim=8, zthreat_hidden=8)
+    cfg.validate()
+    spec = cfg.rollout_tree_spec()
+    assert spec == ld.RolloutTree(8, 5, 0.5, True) and small_config("squares").rollout_tree_spec() is None
+    assert json.loads(json.dumps(cfg.to_dict())) == cfg.to_dict() and lje.JEPAConfig.from_dict(cfg.to_dict()) == cfg
+    for bad in (dict(rollout_tree=8, rollout_branches=(2,)), dict(rollout_tree=8, rollout_siblings=2), dict(rollout_tree=-1),
+                dict(rollout_branch_probability=1.5), dict(zthreat_tree_labels=-2)):
+        try:
+            small_config("squares", rollout_max_steps=5, **bad).validate()
+            raise AssertionError(f"{bad} accepted")
+        except ValueError:
+            pass
+    torch.manual_seed(0)
+    model = lje.LabyrinthJEPA(cfg)
+    source = SearchedThreats(1, rollout_steps=cfg.zthreat_rollout_steps, tree_labels=cfg.zthreat_tree_labels)
+    samples = [ld.build_sample(f, random.Random(60 + i), cfg.mask_config(), rollout_steps=5, tree=spec, threats=source)
+               for i, f in enumerate(FENS[:4])]
+    batch = ld.collate_jepa(samples)
+    sizes = [step.index.numel() for step in batch.rollout]
+    assert sum(sizes) == 8 * 4 and len(set(sizes)) > 1, "eight positions a sample, unevenly over the steps"
+    assert any(plies > 0 for s in samples for _, plies in s.forks), "a line that leaves the tree below the start"
+
+    def rows_at(k):                                      # as collate_jepa orders a step's rows
+        rows = [(i, 0) for i, s in enumerate(samples) if len(s.rollout) > k]
+        return rows + [(i, b + 1) for i, s in enumerate(samples) for b, line in enumerate(s.branches)
+                       if 0 <= k - s.starts()[b + 1] < len(line)]
+
+    def path_to(s, line, j):                             # the moves from the start to position j of a line
+        lines, starts, forks = [s.rollout] + s.branches, s.starts(), [(0, 0)] + list(s.forks)
+        path = []
+        while True:
+            path = lines[line][:j + 1] + path
+            line, plies = forks[line]
+            if plies == 0:
+                return path
+            j = plies - starts[line] - 1
+
+    with torch.no_grad():
+        enc = model.encoder(batch.full)
+        preds = model.predict_rollout(enc.z, enc.squares, batch.rollout)
+        checked = 0
+        for i, s in enumerate(samples):
+            for line, moves in enumerate([s.rollout] + s.branches):
+                path = path_to(s, line, len(moves) - 1)                 # to the line's last position
+                assert len(path) == s.starts()[line] + len(moves)
+                lone = dataclasses.replace(s, rollout=path, branches=[], forks=[], siblings=[])
+                only = ld.collate_jepa([lone])
+                one = model.encoder(only.full)
+                alone = model.predict_rollout(one.z, one.squares, only.rollout)
+                k = len(path) - 1
+                assert torch.allclose(alone[k][0], preds[k][rows_at(k).index((i, line))], atol=1e-5), (i, line)
+                checked += 1
+        assert checked == sum(1 + len(s.branches) for s in samples) > 8
+
+    fresh = lambda: torch.Generator().manual_seed(0)
+    by_step = model.losses(batch, rng=fresh(), rollout_weights=[1.0] * 5)
+    by_position = model.losses(batch, rng=fresh(), rollout_weights=[1.0] * 5, per_position=True)
+    assert by_position.stats["rollout_positions"] == 8.0
+    per_step = [by_step.stats[f"loss_next_{k}"] for k in range(1, 6)]
+    assert abs(float(by_step.next.detach()) - sum(per_step) / 5) < 1e-5, "by step: the steps' means, each counting once"
+    assert abs(float(by_position.next.detach()) - sum(n * v for n, v in zip(sizes, per_step)) / sum(sizes)) < 1e-5, \
+        "by position: every predicted position counts once"
+    assert abs(float(by_position.next.detach()) - float(by_step.next.detach())) > 1e-6
+    # weights by step still apply: a step at weight 0 leaves the mean of the others
+    halved = model.losses(batch, rng=fresh(), rollout_weights=[1.0, 1.0, 0.0, 0.0, 0.0], per_position=True)
+    assert abs(float(halved.next.detach()) - sum(n * v for n, v in zip(sizes[:2], per_step[:2])) / sum(sizes[:2])) < 1e-5
+    # the threat head judges the labelled positions, each counting once: two a tree, within two plies
+    with torch.no_grad():
+        head = model.zthreat_head
+        counts = [int((step.threats.origin != ld.THREATS_NONE).sum()) for step in batch.rollout[:2]]
+        assert sum(counts) == 2 * 4 and all(step.threats is None for step in batch.rollout[2:])
+        parts = [float(lje.threat_scores(head(pred), *head.targets(step.threats, step.graphs), None,
+                                         cfg.zthreat_count_weight, False)[0])
+                 for step, pred in zip(batch.rollout[:2], preds)]
+    assert abs(float(by_step.terms["zthreat_next"].detach()) - sum(parts) / 2) < 1e-5
+    assert abs(float(by_position.terms["zthreat_next"].detach()) - sum(n * v for n, v in zip(counts, parts)) / sum(counts)) < 1e-5
+    assert "zthreat_next_found_step2" in by_position.stats and "zthreat_next_found_step3" not in by_position.stats
+    assert abs(float(by_position.terms["decode_next"].detach()) - float(by_step.terms["decode_next"].detach())) > 1e-7
+    by_position.total.backward()
+    assert float(model.next_predictor.names[0].weight.grad.abs().sum()) > 0
+    # no labelled position at all (zthreat_tree_labels 0): the term is 0, not a division by nothing
+    bare = ld.collate_jepa([ld.build_sample(f, random.Random(60 + i), cfg.mask_config(), rollout_steps=5, tree=spec,
+                                            threats=SearchedThreats(1, rollout_steps=2, tree_labels=0))
+                            for i, f in enumerate(FENS[:4])])
+    none = model.losses(bare, rng=fresh(), rollout_weights=[1.0] * 5, per_position=True)
+    assert torch.isfinite(none.total) and float(none.terms["zthreat_next"].detach()) == 0.0
+    # one line of play a position: the two ways of counting are the same thing
+    lines = ld.collate_jepa([ld.build_sample(f, random.Random(60 + i), cfg.mask_config(), rollout_steps=5,
+                                             threats=SearchedThreats(1, rollout_steps=2)) for i, f in enumerate(FENS[:4])])
+    assert len({step.index.numel() for step in lines.rollout}) == 1
+    a = model.losses(lines, rng=fresh(), rollout_weights=[1.0] * 5)
+    b = model.losses(lines, rng=fresh(), rollout_weights=[1.0] * 5, per_position=True)
+    assert abs(float(a.total.detach()) - float(b.total.detach())) < 1e-5
+
+
 def test_latent_rollout_trains_every_step_without_peeking():
     cfg = small_config("registers", rollout_max_steps=3)
     model = lje.LabyrinthJEPA(cfg)

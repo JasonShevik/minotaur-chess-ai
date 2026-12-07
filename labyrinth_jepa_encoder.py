@@ -28,6 +28,10 @@ answers the predictors are graded against. Two predictors give the training sign
                      rollout_branches adds other lines of play from it, each a first move of its own and
                      random moves after it for the number of plies given: a tree of positions to predict
                      (the legal-threat head judges only the rollout's own, unless zthreat_branches).
+                     rollout_tree > 0 makes each sample's positions a random tree instead, of that many
+                     positions: tall (one line) to wide (a fork at every position) by
+                     rollout_branch_probability; the legal-threat head judges zthreat_tree_labels of the
+                     positions within its plies of the start.
     whole board      (zpred_weight > 0) From z of the masked board, predict the target encoder's z of
                      the whole board: the masked-square task at the level of the position vector. (The
                      predictor is also built, without this loss, when a head judges its output.)
@@ -383,6 +387,10 @@ class JEPAConfig:
                                         # so past what the labels database holds each costs a search
     zthreat_branches: bool = False      # also judge the predicted z of the positions on rollout_branches (to the
                                         # same number of plies): each needs a label, so each costs a search
+    zthreat_tree_labels: int = 3        # (rollout_tree) how many of a tree's positions within zthreat_rollout_steps
+                                        # plies of the start get a label and are judged, drawn evenly among them;
+                                        # -1: all of them. Each costs a search: 3 is what one line labelled to 3
+                                        # plies costs, -1 up to rollout_tree searches a sample
     zthreat_head: str = "linear"        # "linear" | "bilinear" | "piece_mlp": how much the head works out itself
     zthreat_mode: str = "binary"        # "binary": can the threat arise; "count": also in how many sequences
     zthreat_count_weight: float = 1.0   # ("count") the count term's weight beside the yes/no term
@@ -433,6 +441,19 @@ class JEPAConfig:
                                      # a first move no other line starts with, then random moves, that many plies
                                      # in all (at most rollout_max_steps; a step is graded with the rollout's step
                                      # of the same number). (4-ply rollout, branches (3, 3): ten positions a sample)
+    rollout_tree: int = 0            # above 0: every sample's positions to predict are a random TREE of this many
+                                     # instead (ld.RolloutTree), in place of the rollout, siblings and branches. It
+                                     # grows a position at a time: a ply on from the last one, or a new line from
+                                     # another of its positions (the starting one included). No position is deeper
+                                     # than rollout_max_steps; the curriculum cuts the trees by depth as it does
+                                     # rollouts. Every predicted position then counts the same in the losses
+                                     # (losses' per_position), whatever its depth holds in a batch
+    rollout_branch_probability: float = 0.5  # (trees) the chance, at each position, of starting a new line instead
+                                     # of going on with the current one: 0 is one line of rollout_tree plies (tall),
+                                     # 1 forks at every position (wide)
+    rollout_branch_per_sample: bool = True   # (trees) each sample draws its own chance, from a Beta distribution with
+                                     # rollout_branch_probability as its mean, so one batch holds tall and wide
+                                     # trees alike; False: every sample uses that number itself
 
     # ----- Unpooling decisions (REINFORCE) -----
     unpool_rl: bool = True           # False freezes the decision policy; everything else still trains
@@ -477,6 +498,13 @@ class JEPAConfig:
 
     def mask_config(self) -> ld.MaskConfig:
         return ld.MaskConfig(self.mask_min_ratio, self.mask_max_ratio, self.mask_max_block_radius, self.mask_max_block_side)
+
+    def rollout_tree_spec(self) -> Optional[ld.RolloutTree]:
+        """The random tree each sample's positions to predict form (for the loaders), or None without one."""
+        if self.rollout_tree <= 0:
+            return None
+        return ld.RolloutTree(int(self.rollout_tree), self.rollout_max_steps, float(self.rollout_branch_probability),
+                              bool(self.rollout_branch_per_sample))
 
     @property
     def uses_unpool(self) -> bool:
@@ -573,6 +601,15 @@ class JEPAConfig:
             raise ValueError("rollout_siblings must be at least 1")
         if any(int(length) != length or not 1 <= length <= self.rollout_max_steps for length in self.rollout_branches):
             raise ValueError("rollout_branches must be whole numbers of plies from 1 to rollout_max_steps")
+        if self.rollout_tree < 0 or int(self.rollout_tree) != self.rollout_tree:
+            raise ValueError("rollout_tree must be 0 (no tree) or a whole number of positions")
+        if self.rollout_tree > 0 and (self.rollout_siblings > 1 or self.rollout_branches):
+            raise ValueError("rollout_tree takes the place of rollout_siblings and rollout_branches: leave those at "
+                             "1 and ()")
+        if not 0.0 <= self.rollout_branch_probability <= 1.0:
+            raise ValueError("rollout_branch_probability must be between 0 and 1")
+        if self.zthreat_tree_labels < -1 or int(self.zthreat_tree_labels) != self.zthreat_tree_labels:
+            raise ValueError("zthreat_tree_labels must be -1 (every position in the window) or a whole number of positions")
         if self.mark_init_scale <= 0:
             raise ValueError("mark_init_scale must be positive")
         if self.anticollapse_views not in ANTICOLLAPSE_VIEWS:
@@ -1816,7 +1853,7 @@ class LabyrinthJEPA(nn.Module):
     def losses(self, batch: ld.JEPABatch, rng: Optional[torch.Generator] = None,
                rollout_weights: Optional[Sequence[float]] = None,
                threat_weights: Optional[Sequence[float]] = None, with_scores: bool = True,
-               masked_scale: float = 1.0) -> JEPALosses:
+               masked_scale: float = 1.0, per_position: bool = False) -> JEPALosses:
         """
         All training losses for one batch (already on the model's device). rollout_weights: the loss
         weight of each rollout step (rollout_schedule gives them); its length is how many moves ahead to
@@ -1829,6 +1866,12 @@ class LabyrinthJEPA(nn.Module):
         masked_scale: a factor on the weight of every term that reads the masked board (masked_schedule gives it):
         the masked-square loss, the whole-board prediction, the heads judging that prediction, and the masked
         board's share of the regularizer, which the whole board's share makes up for. 1: as the config says.
+        per_position: how the rollout's steps are put together, in the next-position loss and in the heads'
+        judgement of the predictions. False: each step is the mean of its rows and the steps are averaged by
+        their weights, so a step counts the same however many rows it has (one line of play a position: the
+        same thing either way). True: every predicted position counts the same (times its step's weight). For
+        random trees (rollout_tree), where a deep step may hold two rows and the first one hundreds: by step,
+        those two would weigh as much as all the others. The threat head counts the positions that have labels.
         """
         c = self.config
         B = batch.num_graphs
@@ -1872,8 +1915,12 @@ class LabyrinthJEPA(nn.Module):
                 per = self._distance(pred, target_z)
                 loss_sum = loss_sum.index_add(0, step.index, w * per)
                 weight_sum = weight_sum.index_add(0, step.index, torch.full_like(per, w))
-                weighted = weighted + w * per.mean()
-                total_weight += w
+                if per_position:                       # every row counts once, a step as many times as it has rows
+                    weighted = weighted + w * per.sum()
+                    total_weight += w * per.numel()
+                else:
+                    weighted = weighted + w * per.mean()
+                    total_weight += w
                 stats[f"loss_next_{k}"] = float(per.detach().mean())
             next_loss = weighted / max(total_weight, 1e-12)
             first = steps[0].index
@@ -1881,6 +1928,7 @@ class LabyrinthJEPA(nn.Module):
         else:
             ctx_full, next_per_pos, next_loss = None, None, mask_loss.new_zeros(())
         stats["rollout_steps"] = float(len(steps))
+        stats["rollout_positions"] = sum(step.index.numel() for step in steps) / max(B, 1)   # predicted, a position
 
         contributions = {"mask": c.mask_weight * masked_scale * mask_loss, "next": c.next_weight * next_loss}
         total = contributions["mask"] + contributions["next"]
@@ -1973,12 +2021,16 @@ class LabyrinthJEPA(nn.Module):
             stats[f"loss_{name}"] = float(loss.detach())
             stats.update({f"{name}_{key}": value for key, value in scores.items()})
 
-        def over_steps(judge, among=None) -> Tuple[torch.Tensor, Dict[str, float]]:
+        def over_steps(judge, among=None, rows=None) -> Tuple[torch.Tensor, Dict[str, float]]:
             """judge(step, prediction) -> (loss, scores), averaged over the graded steps (or those `among`
-            them) by the rollout weights. A step's own scores are kept as "<score>_step<k>"."""
+            them) by the rollout weights. A step's own scores are kept as "<score>_step<k>". With per_position
+            a step counts as many times as it has rows (rows(step): how many of them the judge grades, when
+            not all)."""
             among = graded if among is None else among
             results = [judge(step, pred) for _, step, pred, _ in among]
             ws = [w for _, _, _, w in among]
+            if per_position:
+                ws = [w * (rows(step) if rows is not None else pred.size(0)) for w, (_, step, pred, _) in zip(ws, among)]
             scale = max(sum(ws), 1e-12)
             loss = sum(w * r[0] for w, r in zip(ws, results)) / scale
             scores = {key: sum(w * r[1][key] for w, r in zip(ws, results)) / scale for key in results[0][1]}
@@ -2053,7 +2105,8 @@ class LabyrinthJEPA(nn.Module):
                     add("zthreat_fit", 1.0, *judge(head(real), tuple(torch.cat(parts) for parts in zip(*wanted))))
                 if c.zthreat_next_weight > 0 and labelled:
                     add("zthreat_next", c.zthreat_next_weight, *over_steps(
-                        lambda step, pred: judge(held_fixed(head, pred), after[id(step)]), labelled))
+                        lambda step, pred: judge(held_fixed(head, pred), after[id(step)]), labelled,
+                        rows=lambda step: int((step.threats.origin != ld.THREATS_NONE).sum())))
                 if c.zthreat_masked_weight > 0:
                     from_masked = held_fixed(head, whole_pred)
                     add("zthreat_masked", c.zthreat_masked_weight * masked_scale, *judge(from_masked, now))

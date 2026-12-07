@@ -567,6 +567,45 @@ def test_a_run_with_branches_trains_and_sits_the_one_line_exam():
         assert results["tree"]["final"]["exam_loss"] > 0 and results["path"]["final"]["exam_loss"] > 0
 
 
+def test_a_run_with_random_trees_trains_by_position_and_sits_the_one_line_exam():
+    """rollout_tree reaches the training and validation batches, which are then weighed by position; the exam stays
+    one line of play, weighed by step, for every run."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cache = make_cache(tmp)
+        settings = dict(total_steps=4, eval_every=2, probe_positions=0, grad_terms_every=0, checkpoint_every=0,
+                        snapshot_first=0, exam=True, exam_positions=8, exam_batch_size=4, exam_workers=0)
+        results = {}
+        for name, positions in (("tree", 6), ("path", 0)):
+            cfg = heads_config(rollout_start_steps=3, rollout_max_steps=3, rollout_tree=positions,
+                               rollout_branch_probability=1.0)
+            seen = []
+            wrapped = lje.LabyrinthJEPA.losses
+
+            def losses(self, batch, *args, _seen=seen, _wrapped=wrapped, **kw):
+                _seen.append((batch.num_graphs, [step.index.numel() for step in batch.rollout], kw.get("per_position", False),
+                              self.training))
+                return _wrapped(self, batch, *args, **kw)
+            lje.LabyrinthJEPA.losses = losses
+            try:
+                results[name] = tj.train(cfg, tiny_run(cache, os.path.join(tmp, name), **settings), log=quiet)
+            finally:
+                lje.LabyrinthJEPA.losses = wrapped
+            results[name + "_calls"] = seen
+        tree, path = results["tree_calls"], results["path_calls"]
+        training = lambda calls: [c for c in calls if c[3]]
+        exams = lambda calls: [c for c in calls if not c[3] and c[0] == 4]
+        validation = lambda calls: [c for c in calls if not c[3] and c[0] == 8]
+        # training batches (8 positions): six positions a tree, more of them at ply 1 than there are samples
+        assert len(training(tree)) == 4 and all(sum(rows) == 48 and rows[0] > 8 and by_position for _, rows, by_position, _ in training(tree))
+        assert all(rows[0] <= 8 and not by_position for _, rows, by_position, _ in training(path))
+        assert validation(tree) and all(sum(rows) == 48 and by_position for _, rows, by_position, _ in validation(tree))
+        # the exam's batches (4 positions) carry one line each, weighed by step, with or without trees
+        assert [c[1] for c in exams(tree)] == [c[1] for c in exams(path)] != []
+        assert not any(by_position for _, _, by_position, _ in exams(tree))
+        assert [h["rollout_positions"] for h in results["tree"]["history"] if "loss" in h] == [6.0] * 4
+        assert results["tree"]["final"]["exam_loss"] > 0 and results["path"]["final"]["exam_loss"] > 0
+
+
 def test_a_stopped_run_carries_on_on_the_gpu():
     """The checkpoint is loaded onto the run's device, the random generator's state with it; resuming on a GPU
     must still restore it (it once failed there, and only there)."""
@@ -592,7 +631,14 @@ def test_a_stopped_run_carries_on_on_the_gpu():
 def test_search_space_and_how_a_point_becomes_a_run():
     names = lambda cs: set(cs.keys())
     full = names(tj.build_search_space())
-    assert full == {name for name, _, _, _ in tj.SEARCH_DIMENSIONS}
+    assert full == {name for name, _, _, _ in tj.SEARCH_DIMENSIONS} - {"rollout_branch_probability"}
+    # how often a random tree forks is searched only for a recipe that has trees, and is fixed like any other
+    assert "rollout_branch_probability" not in names(tj.build_search_space(fixed={"rollout_tree": 0}))
+    trees = tj.build_search_space(seed=2, fixed={"rollout_tree": 10})
+    assert names(trees) == full | {"rollout_branch_probability"}
+    drawn = [dict(point)["rollout_branch_probability"] for point in trees.sample_configuration(30)]
+    assert all(0.0 <= chance <= 1.0 for chance in drawn) and min(drawn) < 0.3 and max(drawn) > 0.7
+    assert "rollout_branch_probability" not in names(tj.build_search_space(fixed={"rollout_tree": 10, "rollout_branch_probability": 0.4}))
     assert {"token_variant", "unpool_layers", "gat_heads", "z_dim", "batch_size", "rollout_curriculum"} <= full
     assert not full & {"zthreat_hidden", "zthreat_head", "decode_hidden", "next_weight", "mask_weight"}, \
         "the heads and the loss weights are not searched"
@@ -623,6 +669,14 @@ def test_search_space_and_how_a_point_becomes_a_run():
         assert len(lje.rollout_schedule(config, full_length_at)) == 10 and full_length_at <= 0.8 * 3_000_000 + 8
         assert abs(config.sigreg_weight - point["sigreg_weight"] * 256 / how["batch_size"]) < 1e-12
     assert seen == {"squares", "unpool"}
+    # a point of a search with trees becomes a recipe with that branch probability; without trees it is left alone
+    for sample in tj.build_search_space(seed=3, fixed={"rollout_tree": 10, "token_variant": "squares"}).sample_configuration(5):
+        point = {**dict(sample), **fixed, "rollout_tree": 10, "token_variant": "squares"}
+        config = lje.JEPAConfig.from_dict(tj.resolve_search(point, 3_000_000)[0])
+        config.validate()
+        assert config.rollout_tree_spec() == ld.RolloutTree(10, 10, point["rollout_branch_probability"], True)
+    assert "rollout_branch_probability" not in tj.resolve_search({**fixed, "token_variant": "squares",
+                                                                  "rollout_branch_probability": 0.9}, 1000)[0]
     # an unpooling setting that is fixed for the whole search does not make the squares configurations invalid
     for variant in ("squares", "unpool"):
         values, _ = tj.resolve_search({**fixed, "token_variant": variant, "unpool_dim": 64, "unpool_layers": 1,

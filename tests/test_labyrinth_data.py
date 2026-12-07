@@ -558,6 +558,180 @@ def test_branches_are_other_lines_of_play_from_the_same_position():
         assert packed.origin.tolist() == [ld.THREATS_COMPUTED] + [ld.THREATS_COMPUTED if with_branches else ld.THREATS_NONE] * len(s.branches)
 
 
+def tree_of(sample):
+    """A sample's tree as [(plies from the start, the NextPosition, the NextPosition it continues from: None for
+    the starting position)], the lines one after the other."""
+    lines, starts, forks = [sample.rollout] + sample.branches, sample.starts(), [(0, 0)] + list(sample.forks)
+    assert len(forks) == len(lines), "one fork per branch"
+    out = []
+    for number, (line, start) in enumerate(zip(lines, starts)):
+        from_line, plies = forks[number]
+        assert plies == start and (plies == 0 or from_line < number), "a line leaves from an earlier line"
+        before = None if plies == 0 else lines[from_line][plies - starts[from_line] - 1]
+        for j, m in enumerate(line):
+            out.append((start + j + 1, m, before))
+            before = m
+    return out
+
+
+def test_random_trees_grow_are_cut_and_are_labelled_as_told():
+    """
+    build_sample's `tree` (a RolloutTree): every sample's positions to predict form a random tree, tall to wide by
+    the branch probability; the curriculum's depth cuts it without changing it; the legal-threat labels go to a
+    set number of the positions near the start, chosen before any is fetched, and are fetched deepest first.
+    """
+    boards = random_positions(10, seed=41, per_start=3)
+    boards.append(chess.Board("7k/8/8/8/8/8/8/K6R b - - 0 1", chess960=True))    # in check, two legal moves
+    fens = [ld.fen_of(b) for b in boards]
+    stalemate = ld.fen_of(chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", chess960=True))
+
+    def check(sample, tree):
+        """The tree is legal play from the starting position, each position reached by a move of its own."""
+        start = chess.Board(sample.fen, chess960=True)
+        orient = (lambda sq: sq) if start.turn == chess.WHITE else (lambda sq: sq ^ 56)
+        boards_at, played = {}, {}
+        nodes = tree_of(sample)
+        for plies, m, before in nodes:
+            current = (start if before is None else boards_at[id(before)]).copy()
+            move = chess.Move.from_uci(m.move)
+            assert move in current.legal_moves and 1 <= plies <= tree.max_depth
+            assert m.move not in played.setdefault(id(before), []), "no move twice from one position"
+            played[id(before)].append(m.move)
+            assert m.from_square == orient(move.from_square), "squares in the starting position's frame"
+            current.push(move)
+            assert m.next_fen == ld.fen_of(current) and m.view is not None and m.threats is None
+            boards_at[id(m)] = current
+        return nodes
+
+    shapes = {}
+    for chance, per_sample in ((0.0, True), (0.5, True), (0.5, False), (1.0, True)):
+        tree = ld.RolloutTree(10, 10, chance, per_sample)
+        samples = [ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree) for i, f in enumerate(fens)]
+        again = [ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree) for i, f in enumerate(fens)]
+        plain = [ld.build_sample(f, random.Random(700 + i), rollout_steps=10) for i, f in enumerate(fens)]
+        for s, a, p in zip(samples, again, plain):
+            nodes = check(s, tree)
+            assert len(nodes) == 10 and s.siblings == [], "ten positions, whatever the shape"
+            assert torch.equal(s.mask, p.mask), "the mask is drawn first: the same as without a tree"
+            assert [m.move for _, m, _ in tree_of(a)] == [m.move for _, m, _ in nodes] and a.forks == s.forks, "reproducible"
+        shapes[chance, per_sample] = [(1 + len(s.branches), max(plies for plies, _, _ in tree_of(s))) for s in samples]
+    assert all(shape == (1, 10) for shape in shapes[0.0, True]), "never a new line: one line of ten plies"
+    assert all(lines == 10 and deepest < 10 for lines, deepest in shapes[1.0, True]), "always a new line: ten lines of one position"
+    mixed = shapes[0.5, True]
+    assert len({lines for lines, _ in mixed}) >= 4 and min(d for _, d in mixed) < max(d for _, d in mixed), \
+        "a sample's own chance: tall and wide trees side by side"
+    spread = lambda shape: max(lines for lines, _ in shape) - min(lines for lines, _ in shape)
+    assert spread(shapes[0.5, False]) < spread(mixed), "one chance for every sample: trees more alike"
+    # lines fork below the starting position too (branches within branches)
+    assert any(plies > 0 for s in samples for _, plies in s.forks)
+    # no position deeper than the tree allows: the line stops there and the next position starts another
+    capped = ld.RolloutTree(10, 3, 0.0)
+    for i, f in enumerate(fens):
+        nodes = check(ld.build_sample(f, random.Random(i), rollout_steps=3, tree=capped), capped)
+        assert len(nodes) == 10 and max(plies for plies, _, _ in nodes) == 3
+    # a position with no legal move has no tree; a tree is not combined with siblings or branches
+    empty = ld.build_sample(stalemate, random.Random(0), rollout_steps=10, tree=ld.RolloutTree(10, 10))
+    assert empty.rollout == [] and empty.branches == [] and empty.forks == []
+    for clash in (dict(siblings=2), dict(branches=(2,))):
+        try:
+            ld.build_sample(fens[0], random.Random(0), rollout_steps=4, tree=ld.RolloutTree(4, 4), **clash)
+            raise AssertionError(f"a tree with {clash} was accepted")
+        except ValueError:
+            pass
+    for bad in (dict(positions=0, max_depth=3), dict(positions=3, max_depth=0), dict(positions=3, max_depth=3, branch_probability=1.5)):
+        try:
+            ld.RolloutTree(**bad)
+            raise AssertionError(f"RolloutTree {bad} accepted")
+        except ValueError:
+            pass
+
+    # ---- batches: every row continues from the row of the position its move was played from ----
+    tree = ld.RolloutTree(10, 10, 0.5)
+    samples = [ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree) for i, f in enumerate(fens)]
+    batch = ld.collate_jepa(samples)
+    assert sum(step.index.numel() for step in batch.rollout) == 10 * len(fens)
+    reached = []                                             # per step: the board each row leads to
+    for k, step in enumerate(batch.rollout):
+        rows = []
+        for row, i in enumerate(step.index.tolist()):
+            start = chess.Board(samples[i].fen, chess960=True)
+            orient = (lambda sq: sq) if start.turn == chess.WHITE else (lambda sq: sq ^ 56)
+            current = (start if k == 0 else reached[k - 1][int(step.parent[row])]).copy()
+            if k == 0:
+                assert int(step.parent[row]) == i
+            move = chess.Move(orient(int(step.move_from[row]) - 64 * i), orient(int(step.move_to[row]) - 64 * i),
+                              int(step.promotion[row]) or None)
+            assert move in current.legal_moves, "the move is one of the position its parent row leads to"
+            current.push(move)
+            rows.append(current)
+        reached.append(rows)
+        for i, s in enumerate(samples):                      # and together the rows are the sample's tree at that depth
+            mine = sorted(ld.fen_of(b) for b, j in zip(rows, step.index.tolist()) if j == i)
+            assert mine == sorted(m.next_fen for plies, m, _ in tree_of(s) if plies == k + 1)
+    compact = ld.collate_jepa(samples, compact=True).to("cpu")
+    assert all(torch.equal(a.graphs.x, b.graphs.x) and torch.equal(a.parent, b.parent) for a, b in zip(compact.rollout, batch.rollout))
+
+    # ---- the curriculum's cut: the same tree, without what lies deeper ----
+    for cut in (1, 2, 4):
+        short = ld.collate_jepa([ld.build_sample(f, random.Random(700 + i), rollout_steps=cut, tree=tree) for i, f in enumerate(fens)])
+        assert len(short.rollout) == cut
+        for a, b in zip(short.rollout, batch.rollout):
+            assert torch.equal(a.index, b.index) and torch.equal(a.parent, b.parent) and torch.equal(a.move_from, b.move_from)
+            assert torch.equal(a.move_to, b.move_to) and torch.equal(a.graphs.x, b.graphs.x)
+
+    # ---- legal-threat labels: a set number of the positions within the head's plies of the start ----
+    class Recorded(SearchedThreats):
+        """Remembers the positions it was asked for, in order."""
+        asked: list
+
+        def counts(self, fen):
+            self.asked.append(fen)
+            return super().counts(fen)
+
+    depths_labelled = set()
+    for i, f in enumerate(fens[:6]):
+        window = [m for plies, m, _ in tree_of(samples[i]) if plies <= 2]
+        picks = {}
+        for wanted in (-1, 0, 1, 3):
+            source = Recorded(1, rollout_steps=2, tree_labels=wanted)
+            source.asked = []
+            s = ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree, threats=source)
+            nodes = tree_of(s)
+            assert [m.move for _, m, _ in nodes] == [m.move for _, m, _ in tree_of(samples[i])], "labels change nothing in the tree"
+            assert all((m.threats is not None) == (plies <= 2) for plies, m, _ in nodes), "only near the start"
+            labelled = [(plies, m) for plies, m, _ in nodes if m.threats is not None and m.threats.origin == ld.THREATS_COMPUTED]
+            bare = [m for plies, m, _ in nodes if m.threats is not None and m.threats.origin == ld.THREATS_NONE]
+            assert len(labelled) == (len(window) if wanted < 0 else min(wanted, len(window)))
+            assert all(m.threats.codes.size == 0 for m in bare) and len(labelled) + len(bare) == len(window)
+            assert s.threats.origin == ld.THREATS_COMPUTED, "the starting position always has its label"
+            # fetched after the tree was built, the deepest first, the starting position last
+            depth_of = {m.next_fen: plies for plies, m in labelled}
+            assert source.asked[-1] == f and sorted(source.asked[:-1]) == sorted(m.next_fen for _, m in labelled)
+            order = [depth_of[fen] for fen in source.asked[:-1]]
+            assert order == sorted(order, reverse=True), f"deepest first, got {order}"
+            picks[wanted] = {m.next_fen for _, m in labelled}
+            if wanted == 1:
+                depths_labelled.update(plies for plies, _ in labelled)
+            # the cut does not change which positions were drawn; one that is cut off is not searched
+            source.asked = []
+            near = ld.build_sample(f, random.Random(700 + i), rollout_steps=1, tree=tree, threats=source)
+            kept = {m.next_fen for plies, m, _ in tree_of(near) if m.threats.origin == ld.THREATS_COMPUTED}
+            assert kept == {m.next_fen for plies, m in labelled if plies <= 1} and len(source.asked) == len(kept) + 1
+        assert picks[1] <= picks[-1] and picks[3] <= picks[-1] and picks[0] == set()
+    assert depths_labelled == {1, 2}, "drawn evenly among them: not always the nearest or the deepest"
+    # in a batch: a step's rows say which of them have a label
+    source = SearchedThreats(1, rollout_steps=2, tree_labels=3)
+    labelled = ld.collate_jepa([ld.build_sample(f, random.Random(700 + i), rollout_steps=10, tree=tree, threats=source)
+                                for i, f in enumerate(fens)])
+    assert [step.threats is not None for step in labelled.rollout[:3]] == [True, True, False]
+    per_sample = torch.zeros(len(fens), dtype=torch.long)
+    for step in labelled.rollout[:2]:
+        assert step.threats.origin.numel() == step.index.numel()
+        per_sample.index_add_(0, step.index, (step.threats.origin == ld.THREATS_COMPUTED).long())
+    in_window = [sum(plies <= 2 for plies, _, _ in tree_of(s)) for s in samples]
+    assert per_sample.tolist() == [min(3, n) for n in in_window] and 2 in in_window and max(in_window) > 3,         "three labelled positions a tree, or as many as lie that near the start (a single line: two)"
+
+
 def test_legal_moves_are_listed_in_the_graphs_frame():
     boards = random_positions(12, seed=31, per_start=6)
     boards += [chess.Board(f, chess960=True) for f in (
