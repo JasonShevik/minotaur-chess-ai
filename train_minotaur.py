@@ -5,6 +5,10 @@ Trains Minotaur (minotaur.py), the player, by self-play.
     python train_minotaur.py --out runs/minotaur/z --input z --encoder <run>/snapshots/step_0350000.pt
                              --cache <labyrinth_ssl_cache> --steps 20000
 
+By default the player may name any two squares and a move against the rules loses the game. --mask-illegal
+lets it name legal moves only. --legal-entropy-weight W (with --entropy-weight lowered or 0) keeps the answer
+unmasked but spreads the player's choice among the legal moves only.
+
 --input board gives the player the board itself, written out (the baseline); --input z gives it a frozen
 Labyrinth encoder's z (--encoder: a training checkpoint or snapshot; its target encoder unless
 --encoder-which online). Everything else is the same for both, so two runs of the same number of steps played
@@ -57,6 +61,11 @@ class RunConfig:
     max_plies: int = 300
     temperature: float = 1.0
     normalize_advantages: bool = True
+    mask_illegal: bool = False       # the player can only name legal moves: it never fouls, and its entropy bonus
+                                     # is over the legal moves by construction
+    legal_entropy_weight: float = 0.0    # a bonus on the entropy over the legal moves alone, with no mask: it spreads
+                                     # the choice among legal moves and gives nothing for weight on the others
+    per_game: bool = False           # every game weighs the same in the loss, instead of every move
     entropy_weight: float = 0.1      # the bonus on the entropy of the player's choices. On the board, 128 x 16 games
                                      # a step: 0.05 and under, the player settles on one move for every position
                                      # within 100 steps and stops learning; 0.1 reaches 93% legal moves in 600 steps
@@ -121,12 +130,14 @@ def _percent(x: float) -> str:
 
 
 def train_line(m: Dict[str, float]) -> str:
-    draws = sum(m["end_" + name] for name in ("stalemate", "bare_material", "fifty_move_rule", "repetition"))
+    draws = sum(m["end_" + name] for name in ("stalemate", "bare_material", "fifty_move_rule"))
     return (f"moves legal {_percent(m['moves_legal'])} (first moves {_percent(m['first_move_legal'])})  "
             f"{m['plies_per_game']:.2f} plies a game  ends: illegal move {_percent(m['end_illegal_move'])}, "
-            f"checkmate {_percent(m['end_checkmate'])}, drawn {_percent(draws)}, still going {_percent(m['end_still_going'])}  "
-            f"groups that teach {_percent(m['groups_with_signal'])}  thinks {m['think_steps']:.1f} steps "
-            f"({_percent(m.get('think_at_cap', 0.0))} at the limit)  {m['games_per_second']:.0f} games/s")
+            f"checkmate {100 * m['end_checkmate']:.2f}%, repetition {_percent(m['end_repetition'])}, other draws "
+            f"{_percent(draws)}, still going {_percent(m['end_still_going'])}  "
+            f"groups that teach {_percent(m['groups_with_signal'])}  entropy {m['entropy']:.2f}  thinks "
+            f"{m['think_steps']:.1f} steps ({_percent(m.get('think_at_cap', 0.0))} at the limit)  "
+            f"{m['games_per_second']:.0f} games/s")
 
 
 def eval_line(m: Dict[str, float]) -> str:
@@ -139,7 +150,8 @@ def eval_line(m: Dict[str, float]) -> str:
 def evaluate(model: mn.Minotaur, inputs, boards: Sequence[chess.Board], starts: Sequence[str], run: RunConfig) -> Dict[str, float]:
     out = mn.legality(model, inputs, boards) if boards else {}
     if starts:
-        against = mn.play_random_mover(model, inputs, starts, random.Random(run.seed + 7), run.max_plies)
+        against = mn.play_random_mover(model, inputs, starts, random.Random(run.seed + 7), run.max_plies,
+                                       mask=run.mask_illegal)
         out.update({"random_" + key: value for key, value in against.items()})
     return out
 
@@ -177,7 +189,8 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         eval_rng = random.Random(run.seed + 1)
         eval_boards = [chess.Board(fen, chess960=True) for fen in draw_starts(held_out, eval_rng, run.eval_positions)]
         eval_starts = draw_starts(held_out, eval_rng, (run.eval_games + 1) // 2)
-        play = mn.PlayConfig(run.group, run.max_plies, run.temperature)
+        play = mn.PlayConfig(run.group, run.max_plies, run.temperature, mask=run.mask_illegal,
+                             legal_squares=run.legal_entropy_weight > 0)
         parameters = sum(p.numel() for p in model.parameters())
         log(f"Minotaur on {inputs.name} ({inputs.dim} values a position), {parameters:,} weights, {device}: "
             f"{run.steps:,} steps of {run.positions} positions x {run.group} games "
@@ -212,7 +225,8 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             starts = draw_starts(positions, random.Random(run.seed * 1_000_003 + step), run.positions)
             games = mn.play_games(model, inputs, starts, play, generator)
             opt.zero_grad(set_to_none=True)
-            learned = mn.learn_from(model, games, run.normalize_advantages, run.entropy_weight, run.temperature)
+            learned = mn.learn_from(model, games, run.normalize_advantages, run.entropy_weight, run.temperature,
+                                    legal_entropy_weight=run.legal_entropy_weight, per_game=run.per_game)
             if learned["moves_with_signal"] > 0:
                 if run.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), run.grad_clip)
@@ -263,6 +277,10 @@ def main() -> None:
     parser.add_argument("--plain-advantages", action="store_false", dest="normalize_advantages",
                         help="a game's result minus its group's mean, not divided by the group's spread")
     parser.add_argument("--entropy-weight", type=float, default=RunConfig.entropy_weight)
+    parser.add_argument("--legal-entropy-weight", type=float, default=RunConfig.legal_entropy_weight,
+                        help="a bonus on the entropy over the legal moves alone (no mask: a foul still loses)")
+    parser.add_argument("--mask-illegal", action="store_true", help="the player can only name legal moves")
+    parser.add_argument("--per-game", action="store_true", help="every game weighs the same in the loss, not every move")
     parser.add_argument("--lr", type=float, default=RunConfig.lr)
     parser.add_argument("--weight-decay", type=float, default=RunConfig.weight_decay)
     parser.add_argument("--grad-clip", type=float, default=RunConfig.grad_clip)

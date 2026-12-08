@@ -9,8 +9,9 @@ Small players on the CPU. They check that two squares name exactly the moves the
 frame; that the board vector is the one Labyrinth's decoder is graded against; that thinking halts each
 position on its own; that the moves drawn and their log-probabilities agree; that self-play follows the rules
 (scripted games: a checkmate, a move against the rules, a draw, a game cut short) and records every move;
-that the group-relative loss is the one written down; that a player learns legal moves from results alone;
-and that a run logs, saves and carries on, on the board and on a Labyrinth encoder's z.
+that the group-relative loss is the one written down; that with the mask on only legal moves are named and
+scored, and that the entropy over the legal moves alone is what it says; that a player learns legal moves from
+results alone; and that a run logs, saves and carries on, on the board and on a Labyrinth encoder's z.
 """
 import json
 import os
@@ -82,7 +83,7 @@ class Scripted:
     def think(self, x):
         return x, torch.full((x.size(0),), 3, dtype=torch.long)
 
-    def choose(self, h, generator=None, greedy=False, temperature=1.0):
+    def choose(self, h, generator=None, greedy=False, temperature=1.0, allowed=None):
         moves = self.script[self.ply]
         self.ply += 1
         if len(moves) == 1:
@@ -202,10 +203,11 @@ def test_moves_are_drawn_from_the_distributions_they_are_scored_by():
         again = model.choose(h, torch.Generator().manual_seed(4))
         assert torch.equal(drawn.from_square, again.from_square) and torch.equal(drawn.to_square, again.to_square)
         nothing = torch.zeros(40, dtype=torch.bool)
-        log_prob, entropy = model.log_prob(h, drawn, nothing)
+        log_prob, entropy, legal = model.log_prob(h, drawn, nothing)
+        assert legal is None, "no legal squares given, no entropy over them"
         pair = (drawn.from_square * 64 + drawn.to_square)[:, None]
         assert torch.allclose(log_prob, table.gather(1, pair).squeeze(1).log(), atol=1e-4), "the table's probability of the pair"
-        with_piece, _ = model.log_prob(h, drawn, ~nothing)
+        with_piece = model.log_prob(h, drawn, ~nothing)[0]
         piece = torch.log_softmax(model.promotion_logits(h, drawn.from_square, drawn.to_square), -1).gather(1, drawn.promotion[:, None]).squeeze(1)
         assert torch.allclose(with_piece, log_prob + piece, atol=1e-5), "the promotion choice counts only where it was used"
         assert entropy.shape == (40,) and bool((entropy > 0).all()) and bool((entropy <= 2 * np.log(64) + 1e-4).all())
@@ -324,7 +326,7 @@ def test_a_game_is_judged_against_its_own_group():
                      result=torch.tensor([[1.0, -1.0], [0.0, 1.0]]), end=torch.zeros(2, 2, dtype=torch.long),
                      plies=torch.tensor([[2, 2], [1, 2]]))
     h, _ = model.think(features)
-    log_prob, _ = model.log_prob(h[rows], choice, games.promoted)
+    log_prob = model.log_prob(h[rows], choice, games.promoted)[0]
     advantage = torch.tensor([1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0])       # games 0-3: +1, -1, -1, +1; the second player's negated
     wanted = -(advantage * log_prob).sum() / 7
     target = float(wanted.detach())
@@ -344,6 +346,128 @@ def test_a_game_is_judged_against_its_own_group():
     model.zero_grad()
     assert mn.learn_from(model, games)["moves_with_signal"] == 0.0
     assert all(p.grad is None or float(p.grad.abs().sum()) == 0 for p in model.parameters())
+
+
+def test_the_mask_and_the_entropy_over_legal_moves():
+    torch.manual_seed(3)
+    boards = random_boards(30, seed=31) + special_boards()
+    n = len(boards)
+    x = mn.BoardInput("cpu")(boards)
+    tables = torch.from_numpy(np.stack([mn.legal_table(b) for b in boards]))
+    for board, table in zip(boards, tables):
+        assert sorted(table.flatten().nonzero().squeeze(1).tolist()) == ld.legal_codes(board)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=64, head_hidden=32))
+    h, _ = model.think(x)
+    rows = torch.arange(n)
+
+    # ---- with the mask on, only legal moves are named: drawn or likeliest ----
+    for greedy in (False, True):
+        for seed in range(3):
+            pick = model.choose(h, torch.Generator().manual_seed(seed), greedy=greedy, allowed=tables)
+            assert bool(tables[rows, pick.from_square, pick.to_square].all())
+            assert all(mn.named_move(b, int(a), int(c), int(d))[0] is not None
+                       for b, a, c, d in zip(boards, pick.from_square, pick.to_square, pick.promotion))
+    free = model.choose(h, torch.Generator().manual_seed(0))
+    assert not bool(tables[rows, free.from_square, free.to_square].all()), "without it an untrained player fouls"
+
+    # ---- and scored: a position's legal moves share all the probability, as the two choices divide it ----
+    nothing = torch.zeros(1, dtype=torch.bool)
+    for i in (0, 7, n - 4, n - 1):
+        pairs = tables[i].nonzero()
+        one = mn.Choice(pairs[:, 0], pairs[:, 1], torch.zeros(len(pairs), dtype=torch.long))
+        log_prob, entropy, legal = model.log_prob(h[i:i + 1].expand(len(pairs), -1), one, nothing.expand(len(pairs)),
+                                                  from_allowed=tables[i].any(-1).expand(len(pairs), -1),
+                                                  to_allowed=tables[i][pairs[:, 0]], masked=True)
+        assert abs(float(log_prob.exp().sum()) - 1.0) < 1e-4 and torch.equal(entropy, legal)
+        q_from = torch.softmax(model.from_logits(h[i:i + 1]).masked_fill(~tables[i].any(-1), float("-inf")), -1)[0]
+        for j, (a, b) in enumerate(pairs.tolist()):
+            q_to = torch.softmax(model.to_logits(h[i:i + 1], torch.tensor([a])).masked_fill(~tables[i][a], float("-inf")), -1)[0]
+            assert abs(float(log_prob[j]) - float((q_from[a] * q_to[b]).log())) < 1e-4
+            wanted = -(q_from[q_from > 0] * q_from[q_from > 0].log()).sum() - (q_to[q_to > 0] * q_to[q_to > 0].log()).sum()
+            assert abs(float(entropy[j]) - float(wanted)) < 1e-4
+    try:
+        model.log_prob(h, free, nothing.expand(n), masked=True)
+        raise AssertionError("masked moves scored without their legal squares")
+    except ValueError:
+        pass
+
+    # ---- without the mask: the same log-probabilities as ever, and the entropy over the legal squares beside them ----
+    plain = model.log_prob(h, free, nothing.expand(n))
+    may_leave, may_reach = tables.any(-1), tables[rows, free.from_square]
+    log_prob, entropy, legal = model.log_prob(h, free, nothing.expand(n), from_allowed=may_leave, to_allowed=may_reach)
+    assert torch.allclose(log_prob, plain[0]) and torch.allclose(entropy, plain[1]), "the legal squares change nothing in the answer"
+    stuck = ~may_reach.any(-1)
+    assert bool(stuck.any()) and bool((~stuck).any()), "some chosen squares hold nothing that may move, some do"
+    for i in range(n):
+        q_from = torch.softmax(model.from_logits(h[i:i + 1]).masked_fill(~may_leave[i], float("-inf")), -1)[0]
+        wanted = -(q_from[q_from > 0] * q_from[q_from > 0].log()).sum()
+        if not bool(stuck[i]):
+            q_to = torch.softmax(model.to_logits(h[i:i + 1], free.from_square[i:i + 1]).masked_fill(~may_reach[i], float("-inf")), -1)[0]
+            wanted = wanted - (q_to[q_to > 0] * q_to[q_to > 0].log()).sum()
+        assert abs(float(legal[i]) - float(wanted)) < 1e-4, "nothing for the second choice when the first is no piece that may move"
+    assert bool((legal <= entropy + 1e-4).all()), "fewer squares to spread over"
+    # it spreads the choice among the legal squares and moves no weight toward or away from the others
+    model.zero_grad()
+    model.log_prob(h[:1], mn.Choice(free.from_square[:1], free.to_square[:1], free.promotion[:1]), nothing,
+                   from_allowed=may_leave[:1], to_allowed=may_reach[:1])[2].sum().backward()
+    pull = model.from_head.bias.grad
+    assert bool(torch.isfinite(pull).all()) and float(pull[~may_leave[0]].abs().max()) == 0.0 and float(pull[may_leave[0]].abs().max()) > 0
+    assert abs(float(pull.sum())) < 1e-5
+
+    # ---- self-play with the mask on never fouls, and its record holds the legal squares ----
+    inputs = mn.BoardInput("cpu")
+    starts = [ld.fen_of(b) for b in boards[:4]]
+    games = mn.play_games(model, inputs, starts, mn.PlayConfig(group=4, max_plies=10, mask=True), torch.Generator().manual_seed(0))
+    assert games.masked and bool(games.legal.all()) and not bool((games.end == mn.ILLEGAL).any())
+    assert games.from_allowed.shape == (games.features.size(0), 64) and games.to_allowed.shape == (games.moves, 64)
+    assert bool(games.to_allowed.gather(1, games.choice.to_square[:, None]).all())
+    for g in range(16):
+        board = chess.Board(starts[g // 4], chess960=True)
+        for r in (games.game == g).nonzero().squeeze(1).tolist():
+            table = torch.from_numpy(mn.legal_table(board))
+            assert torch.equal(games.from_allowed[games.row[r]], table.any(-1))
+            assert torch.equal(games.to_allowed[r], table[int(games.choice.from_square[r])])
+            board.push(mn.named_move(board, int(games.choice.from_square[r]), int(games.choice.to_square[r]), int(games.choice.promotion[r]))[0])
+    out = mn.play_random_mover(model, inputs, starts, random.Random(0), max_plies=12, mask=True)
+    assert out["lost_by_illegal_move"] == 0.0
+
+    # the loss of masked games is scored under the mask; every game can weigh the same instead of every move
+    h2, _ = model.think(games.features)
+    log_prob, entropy, legal = model.log_prob(h2[games.row], games.choice, games.promoted, 1.0,
+                                              games.from_allowed[games.row], games.to_allowed, True)
+    advantage = mn.group_advantages(games.result).flatten()[games.game]
+    advantage = torch.where(games.starter, advantage, -advantage)
+    per_move = float((-(advantage * log_prob).sum() / games.moves).detach())
+    weights = 1.0 / (games.plies.flatten()[games.game].float() * 16)
+    assert abs(float(weights.sum()) - 1.0) < 1e-5
+    per_game = float((-(weights * advantage * log_prob).sum()).detach())
+    for chunk in (4096, 3):
+        model.zero_grad()
+        stats = mn.learn_from(model, games, entropy_weight=0.1, chunk=chunk)
+        assert abs(stats["loss"] - per_move) < 1e-5 and abs(stats["entropy"] - float(entropy.mean())) < 1e-5
+        assert abs(stats["legal_entropy"] - stats["entropy"]) < 1e-6, "under the mask the two are one"
+        model.zero_grad()
+        assert abs(mn.learn_from(model, games, chunk=chunk, per_game=True)["loss"] - per_game) < 1e-5
+    assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in model.parameters())
+
+    # ---- without the mask the legal squares can be noted all the same, for the entropy over them ----
+    noted = mn.play_games(model, inputs, starts, mn.PlayConfig(group=4, max_plies=4, legal_squares=True), torch.Generator().manual_seed(0))
+    plain = mn.play_games(model, inputs, starts, mn.PlayConfig(group=4, max_plies=4), torch.Generator().manual_seed(0))
+    assert not noted.masked and torch.equal(noted.choice.from_square, plain.choice.from_square) and plain.from_allowed is None
+    assert not bool(noted.legal.all()) and bool((noted.to_allowed.any(-1) | ~noted.legal).all()), "a legal move left a square that may be left"
+    model.zero_grad()
+    with_bonus = mn.learn_from(model, noted, legal_entropy_weight=0.1)
+    assert with_bonus["legal_entropy"] > 0 and with_bonus["legal_entropy"] < with_bonus["entropy"]
+    try:
+        mn.learn_from(model, plain, legal_entropy_weight=0.1)
+        raise AssertionError("an entropy over legal moves without the legal moves")
+    except ValueError:
+        pass
+
+    # ---- the whole board's graph, built once, is the one the encoder is trained on ----
+    for board in boards[:10]:
+        a, b = mn.whole_view(ld.fen_of(board)), ld.build_views(ld.fen_of(board), NONE)[0]
+        assert torch.equal(a.x, b.x) and torch.equal(a.edge_index, b.edge_index) and torch.equal(a.edge_attr, b.edge_attr)
 
 
 def test_a_player_learns_legal_moves_from_results_alone():
@@ -405,7 +529,7 @@ def test_a_run_logs_saves_and_carries_on():
         history = [json.loads(line) for line in open(os.path.join(out, "history.jsonl"))]
         assert [(e["kind"], e["step"]) for e in history] == [("eval", 0), ("train", 2), ("train", 3), ("eval", 3)]
         for key in ("moves_legal", "first_move_legal", "plies_per_game", "groups_with_signal", "think_steps", "think_at_cap",
-                    "end_illegal_move", "end_checkmate", "loss", "games_per_second"):
+                    "end_illegal_move", "end_checkmate", "end_repetition", "loss", "entropy", "games_per_second"):
             assert key in history[1], key
         for key in ("legal_mass", "greedy_legal", "random_won", "random_lost_by_illegal_move", "random_score"):
             assert key in history[0], key
@@ -429,6 +553,16 @@ def test_a_run_logs_saves_and_carries_on():
             raise AssertionError("another group size carried on in the same folder")
         except ValueError as error:
             assert "group" in str(error)
+        # the other ways to run it: the mask; the entropy over legal moves with every game weighing the same
+        small = {**base, "steps": 2, "eval_every": 2, "snapshot_every": 0}
+        masked = tm.train(tm.RunConfig(**{**small, "out_dir": os.path.join(folder, "masked"), "mask_illegal": True}), log=lines.append)
+        assert masked["final"]["random_lost_by_illegal_move"] == 0.0 and masked["steps"] == 2
+        rows = [json.loads(line) for line in open(os.path.join(folder, "masked", "history.jsonl"))]
+        assert rows[-2]["moves_legal"] == 1.0 and rows[-2]["end_illegal_move"] == 0.0 and rows[-2]["plies_per_game"] > 3
+        spread = tm.train(tm.RunConfig(**{**small, "out_dir": os.path.join(folder, "spread"), "entropy_weight": 0.02,
+                                          "legal_entropy_weight": 0.1, "per_game": True}), log=lines.append)
+        rows = [json.loads(line) for line in open(os.path.join(folder, "spread", "history.jsonl"))]
+        assert spread["steps"] == 2 and rows[-2]["legal_entropy"] > 0 and rows[-2]["end_illegal_move"] > 0.5
         # the stop switch saves and closes
         stopped = tm.train(tm.RunConfig(**{**base, "out_dir": os.path.join(folder, "stopped")}), log=lines.append, stop=lambda: True)
         assert stopped["stopped"] and stopped["steps"] == 1 and os.path.exists(os.path.join(folder, "stopped", "last.pt"))
@@ -453,6 +587,16 @@ def test_a_run_on_a_labyrinth_encoders_z():
             online = mn.LabyrinthInput.from_checkpoint(snapshot, "cpu", which="online")(boards)
             assert torch.allclose(online, jepa.encoder(graphs).z, atol=1e-5)
         assert z.shape == (9, config.z_dim) == (9, inputs.dim) and not any(p.requires_grad for p in inputs.encoder.parameters())
+        # graphs built by worker processes, handed back in the compact form and joined: the same z
+        shared = mn.LabyrinthInput.from_checkpoint(snapshot, "cpu", batch_size=4, workers=2)
+        try:
+            assert torch.allclose(shared(boards), z, atol=1e-5) and torch.allclose(shared(boards[:3]), z[:3], atol=1e-5)
+        finally:
+            shared.close()
+        parts = [mn._packed_graphs([ld.fen_of(b) for b in boards[lo:lo + 3]]) for lo in (0, 3, 6)]
+        joined = mn._joined([mn._on_device(part, "cpu") for part in parts])
+        assert joined.num_graphs == 9 and all(torch.equal(getattr(joined, k), getattr(graphs, k)) for k in ("x", "edge_index", "edge_attr", "batch"))
+        assert {part[0] for part in parts} <= {"compact", "plain"}
         lines: List[str] = []
         run = tm.RunConfig(out_dir=os.path.join(folder, "run"), cache_dir=cache, input="z", encoder=snapshot, positions=4,
                            group=4, max_plies=4, hidden=32, think_max=6, steps=2, log_every=1, eval_every=2,

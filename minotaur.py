@@ -10,7 +10,8 @@ What it is given
                       rights. The baseline: everything the position holds, nothing made explicit.
       LabyrinthInput  a frozen Labyrinth encoder's z.
 
-    Nothing else: no square tokens, no list of legal moves, no mask on what it may answer.
+    Nothing else: no square tokens, no list of legal moves, and by default no mask on what it may answer
+    (PlayConfig.mask is the other way: then it can only name moves the rules allow, and never fouls).
 
 What it does with it
     A recurrent cell refines a hidden state on the SAME position, step after step, and halts when a step no
@@ -36,7 +37,10 @@ How it learns
     chooses evenly). Without it the player settles within a hundred updates on ONE move that it names in
     every position; from then on the games of a group are copies of each other and nothing more is learned.
     The bonus keeps the choices broad enough for the games of a group to differ, and so it also sets how
-    often the player tries a move outside the ones it knows, most of which are against the rules.
+    often the player tries a move outside the ones it knows, most of which are against the rules. A second
+    form of it (legal_entropy_weight) counts only the squares the rules allow: it spreads the choice among the
+    legal moves and gives nothing for weight on the others. The rules then enter the loss, never the answer:
+    the player can still name any square, and a foul still loses.
 
 train_minotaur.py runs it.
 """
@@ -51,6 +55,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import chess_graph as cg
 import labyrinth_data as ld
 import labyrinth_jepa_encoder as lje
 
@@ -82,6 +87,13 @@ def named_move(board: chess.Board, from_square: int, to_square: int, promotion: 
     if board.is_legal(move):
         return move, promotes
     return None, False
+
+
+def legal_table(board: chess.Board) -> np.ndarray:
+    """[64, 64] bool: [from, to] is True where the two squares name a legal move (the side to move's frame)."""
+    table = np.zeros(64 * 64, dtype=bool)
+    table[ld.legal_codes(board)] = True
+    return table.reshape(64, 64)
 
 
 def ending(board: chess.Board) -> Optional[int]:
@@ -143,20 +155,58 @@ class BoardInput:
         pass
 
 
-_NO_MASK = torch.zeros(64, dtype=torch.bool)
+def whole_view(fen: str) -> ld.GraphView:
+    """The graph of a position with nothing hidden: ld.build_views' first, without building the masked one."""
+    board = chess.Board(fen, chess960=True)
+    edges, x = cg.create_filled_chess_graphs(fen, cg.castling_rook_squares_from_board(board))
+    return ld.GraphView.from_edge_lists(edges, x)
 
 
-def _packed_graphs(fens: Sequence[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """The positions' graphs as one batch, in numpy (what a worker process hands back)."""
-    g = ld.pack_views([ld.build_views(fen, _NO_MASK)[0] for fen in fens])
-    return g.x.numpy(), g.edge_index.numpy(), g.edge_attr.numpy(), g.num_graphs
+def _packed_graphs(fens: Sequence[str]) -> Tuple:
+    """
+    The positions' graphs as one batch, in numpy (what a worker process hands back): in labyrinth_data's compact
+    form (the edges once, the edge features as the first graph's and where the others differ: about a hundredth
+    of the bytes), or as they are should the graphs not allow that.
+    """
+    g = ld.pack_views_compact([whole_view(fen) for fen in fens])
+    if isinstance(g, ld.CompactGraphs):
+        return ("compact", g.x.numpy(), g.edge_index.numpy(), g.edge_attr.numpy(), g.changed.numpy(), g.value.numpy(), g.num_graphs)
+    return ("plain", g.x.numpy(), g.edge_index.numpy(), g.edge_attr.numpy(), g.num_graphs)
+
+
+def _one_thread() -> None:
+    """For a worker process: one thread each, or a dozen workers fight over the processor's threads."""
+    torch.set_num_threads(1)
+
+
+def _on_device(part: Tuple, device) -> ld.GraphBatch:
+    """What _packed_graphs handed back, as a GraphBatch on the device."""
+    arrays = [torch.from_numpy(a) for a in part[1:-1]]
+    if part[0] == "compact":
+        return ld.CompactGraphs(*arrays, part[-1]).to(device)
+    n = part[-1]
+    return ld.GraphBatch(*arrays, torch.arange(n).repeat_interleave(arrays[0].size(0) // n), n).to(device)
+
+
+def _joined(batches: Sequence[ld.GraphBatch]) -> ld.GraphBatch:
+    """Several batches of graphs as one."""
+    if len(batches) == 1:
+        return batches[0]
+    edges, index, nodes, graphs = [], [], 0, 0
+    for g in batches:
+        edges.append(g.edge_index + nodes)
+        index.append(g.batch + graphs)
+        nodes += g.x.size(0)
+        graphs += g.num_graphs
+    return ld.GraphBatch(torch.cat([g.x for g in batches]), torch.cat(edges, dim=1),
+                         torch.cat([g.edge_attr for g in batches]), torch.cat(index), graphs)
 
 
 class LabyrinthInput:
     """
     A frozen Labyrinth encoder's z as the vector. The graphs are built on the processor, `batch_size` positions
-    at a time; workers > 0 builds them in that many processes (a graph costs about a millisecond, so one
-    process supplies under a thousand positions a second).
+    at a time; workers > 0 builds them in that many processes (a graph costs about half a millisecond, so one
+    process supplies under two thousand positions a second).
     """
 
     name = "z"
@@ -168,10 +218,10 @@ class LabyrinthInput:
             p.requires_grad_(False)
         self.dim = int(encoder.config.z_dim)
         self.batch_size = int(batch_size)
-        self.pool = None
+        self.pool, self.workers = None, int(workers)
         if workers > 0:
             import multiprocessing
-            self.pool = multiprocessing.get_context("spawn").Pool(workers)
+            self.pool = multiprocessing.get_context("spawn").Pool(workers, initializer=_one_thread)
 
     @classmethod
     def from_checkpoint(cls, path: str, device, which: str = "target", **kwargs) -> "LabyrinthInput":
@@ -182,14 +232,18 @@ class LabyrinthInput:
     @torch.no_grad()
     def __call__(self, boards: Sequence[chess.Board]) -> torch.Tensor:
         fens = [ld.fen_of(b) for b in boards]
-        chunks = [fens[lo:lo + self.batch_size] for lo in range(0, len(fens), self.batch_size)]
-        packed = self.pool.map(_packed_graphs, chunks) if self.pool is not None and len(chunks) > 1 \
-            else [_packed_graphs(chunk) for chunk in chunks]
-        out = []
-        for x, edge_index, edge_attr, n in packed:
-            graphs = ld.GraphBatch(torch.from_numpy(x), torch.from_numpy(edge_index), torch.from_numpy(edge_attr),
-                                   torch.arange(n).repeat_interleave(x.shape[0] // n), n).to(self.device)
-            out.append(self.encoder(graphs).z.float())
+        if self.pool is not None and len(fens) >= 4 * self.workers:
+            share = -(-len(fens) // self.workers)             # every worker a share of the positions
+            parts = self.pool.map(_packed_graphs, [fens[lo:lo + share] for lo in range(0, len(fens), share)])
+        else:
+            parts = [_packed_graphs(fens[lo:lo + self.batch_size]) for lo in range(0, len(fens), self.batch_size)]
+        out, group, held = [], [], 0
+        for i, part in enumerate(parts):                     # the encoder takes them batch_size positions at a time
+            group.append(_on_device(part, self.device))
+            held += part[-1]
+            if held >= self.batch_size or i == len(parts) - 1:
+                out.append(self.encoder(_joined(group)).z.float())
+                group, held = [], 0
         return torch.cat(out)
 
     def close(self) -> None:
@@ -285,39 +339,73 @@ class Minotaur(nn.Module):
 
     @torch.no_grad()
     def choose(self, h: torch.Tensor, generator: Optional[torch.Generator] = None, greedy: bool = False,
-               temperature: float = 1.0) -> Choice:
-        """A move for each state: drawn from its distributions (at `temperature`), or the likeliest (greedy)."""
-        def pick(logits: torch.Tensor) -> torch.Tensor:
+               temperature: float = 1.0, allowed: Optional[torch.Tensor] = None) -> Choice:
+        """
+        A move for each state: drawn from its distributions (at `temperature`), or the likeliest (greedy).
+        allowed [N, 64, 64] bool (each position's legal_table): the mask. Only squares a piece may leave can be
+        chosen first, and only squares that piece may go to second, so the move is always legal.
+        """
+        def pick(logits: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+            if mask is not None:
+                logits = logits.masked_fill(~mask, float("-inf"))
             if greedy:
                 return logits.argmax(-1)
             return torch.multinomial(F.softmax(logits / temperature, dim=-1), 1, generator=generator).squeeze(1)
 
-        a = pick(self.from_logits(h))
-        b = pick(self.to_logits(h, a))
+        a = pick(self.from_logits(h), None if allowed is None else allowed.any(-1))
+        b = pick(self.to_logits(h, a), None if allowed is None else allowed[torch.arange(h.size(0), device=h.device), a])
         return Choice(a, b, pick(self.promotion_logits(h, a, b)))
 
-    def log_prob(self, h: torch.Tensor, choice: Choice, promoted: torch.Tensor,
-                 temperature: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
+    def log_prob(self, h: torch.Tensor, choice: Choice, promoted: torch.Tensor, temperature: float = 1.0,
+                 from_allowed: Optional[torch.Tensor] = None, to_allowed: Optional[torch.Tensor] = None,
+                 masked: bool = False) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """
-        The log-probability of each row's move as it was drawn (the promotion choice counted only where
-        `promoted`), and the entropy of the two square choices (the second for the first as made).
+        -> the log-probability of each row's move as it was drawn (the promotion choice counted only where
+        `promoted`); the entropy of the two square choices (the second for the first as made); and that entropy
+        over the legal squares alone (None unless the legal squares are given).
+        from_allowed [N, 64] bool: the squares a piece may leave. to_allowed [N, 64] bool: the squares the
+        piece on the chosen square may go to (none when it may not move). Over the legal squares alone, a choice
+        is the distribution's weight on them, scaled to sum to 1: weight elsewhere neither adds nor takes away.
+        masked: the moves were drawn with the mask on, so their distributions are those, and the two entropies
+        are the same.
         """
-        a = F.log_softmax(self.from_logits(h) / temperature, dim=-1)
-        b = F.log_softmax(self.to_logits(h, choice.from_square) / temperature, dim=-1)
+        first, second = self.from_logits(h) / temperature, self.to_logits(h, choice.from_square) / temperature
+        legal = None
+        if from_allowed is not None:
+            movable = to_allowed.any(-1)
+            a_legal = _log_softmax_over(first, from_allowed)
+            b_legal = _log_softmax_over(second, to_allowed | ~movable[:, None])
+            legal = _entropy(a_legal) + _entropy(b_legal) * movable
+        if masked:
+            if legal is None:
+                raise ValueError("moves drawn with the mask on are scored with the legal squares they were drawn from")
+            a, b, entropy = a_legal, b_legal, legal
+        else:
+            a, b = F.log_softmax(first, dim=-1), F.log_softmax(second, dim=-1)
+            entropy = _entropy(a) + _entropy(b)
         p = F.log_softmax(self.promotion_logits(h, choice.from_square, choice.to_square) / temperature, dim=-1)
         log_prob = a.gather(1, choice.from_square[:, None]).squeeze(1) + b.gather(1, choice.to_square[:, None]).squeeze(1) \
-            + p.gather(1, choice.promotion[:, None]).squeeze(1) * promoted.to(a.dtype)
-        entropy = -(a.exp() * a).sum(-1) - (b.exp() * b).sum(-1)
-        return log_prob, entropy
+            + p.gather(1, choice.promotion[:, None]).squeeze(1) * promoted.to(p.dtype)
+        return log_prob, entropy, legal
 
     @torch.no_grad()
     def move_table(self, h: torch.Tensor) -> torch.Tensor:
-        """[N, 4096] the probability of every pair of squares, as from * 64 + to (each row sums to 1)."""
+        """[N, 4096] the probability of every pair of squares, as from * 64 + to, with no mask (each row sums to 1)."""
         n = h.size(0)
         first = F.softmax(self.from_logits(h), dim=-1)
         squares = torch.arange(64, device=h.device)
         second = F.softmax(self.to_logits(h.repeat_interleave(64, dim=0), squares.repeat(n)), dim=-1).view(n, 64, 64)
         return (first[:, :, None] * second).view(n, 64 * 64)
+
+
+def _log_softmax_over(logits: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
+    """The log of the distribution over the allowed entries alone (-inf elsewhere)."""
+    return F.log_softmax(logits.masked_fill(~allowed, float("-inf")), dim=-1)
+
+
+def _entropy(log_p: torch.Tensor) -> torch.Tensor:
+    p = log_p.exp()
+    return -(p * torch.where(p > 0, log_p, torch.zeros_like(log_p))).sum(-1)
 
 
 # ##### ##### ##### ##### #####
@@ -329,6 +417,9 @@ class PlayConfig:
     group: int = 16                  # games played from each starting position
     max_plies: int = 300             # a game still going after this many plies stops as a draw (counted apart)
     temperature: float = 1.0         # of the distributions the moves are drawn from
+    mask: bool = False               # the player can only name moves the rules allow (it never fouls)
+    legal_squares: bool = False      # note every position's legal squares in the record (the mask does anyway):
+                                     # what an entropy bonus over the legal moves needs
 
 
 @dataclass
@@ -348,6 +439,9 @@ class Games:
     result: torch.Tensor             # [P, G] for the side that moved first: 1 won, 0 drew, -1 lost
     end: torch.Tensor                # [P, G] how it ended: an index into ENDS
     plies: torch.Tensor              # [P, G] moves made in it, the losing illegal one included
+    from_allowed: Optional[torch.Tensor] = None   # [U, 64] bool: the squares a piece may leave (when noted)
+    to_allowed: Optional[torch.Tensor] = None     # [S, 64] bool: where the piece on the chosen square may go
+    masked: bool = False             # the moves were drawn with the mask on
 
     @property
     def moves(self) -> int:
@@ -369,6 +463,10 @@ def _distinct(boards: Sequence[chess.Board]) -> Tuple[List[chess.Board], List[in
     return distinct, which
 
 
+def _legal_tables(boards: Sequence[chess.Board], device) -> torch.Tensor:
+    return torch.from_numpy(np.stack([legal_table(b) for b in boards])).to(device)
+
+
 @torch.no_grad()
 def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfig,
                generator: Optional[torch.Generator] = None) -> Games:
@@ -382,8 +480,9 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
     boards = [chess.Board(fen, chess960=True) for fen in starts for _ in range(size)]
     n = len(boards)
     result, end, plies = np.zeros(n, dtype=np.float32), np.full(n, CAP, dtype=np.int64), np.full(n, config.max_plies, dtype=np.int64)
-    features, thinking = [], []
+    features, thinking, may_leave, may_reach = [], [], [], []
     rows, firsts, seconds, thirds, promoted, games, starter, legal = [], [], [], [], [], [], [], []
+    noted = config.mask or config.legal_squares
     shown = 0
     going = list(range(n))
     was_training = model.training
@@ -395,7 +494,14 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
         x = inputs(distinct)
         h, steps = model.think(x)
         at = torch.tensor(which, device=device)
-        choice = model.choose(h[at], generator, temperature=config.temperature)
+        tables = _legal_tables(distinct, device) if noted else None
+        if config.mask:
+            choice = model.choose(h[at], generator, temperature=config.temperature, allowed=tables[at])
+        else:
+            choice = model.choose(h[at], generator, temperature=config.temperature)
+        if noted:
+            may_leave.append(tables.any(-1))
+            may_reach.append(tables[at, choice.from_square.to(device)])
         a, b, c = choice.from_square.tolist(), choice.to_square.tolist(), choice.promotion.tolist()
         features.append(x)
         thinking.append(steps)
@@ -432,7 +538,9 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
                  starter=tensor(starter, torch.bool), legal=tensor(legal, torch.bool),
                  result=torch.from_numpy(result).to(device).view(groups, size),
                  end=torch.from_numpy(end).to(device).view(groups, size),
-                 plies=torch.from_numpy(plies).to(device).view(groups, size))
+                 plies=torch.from_numpy(plies).to(device).view(groups, size),
+                 from_allowed=torch.cat(may_leave) if may_leave else None,
+                 to_allowed=torch.cat(may_reach) if may_reach else None, masked=config.mask)
 
 
 def group_advantages(result: torch.Tensor, normalize: bool = True) -> torch.Tensor:
@@ -448,21 +556,35 @@ def group_advantages(result: torch.Tensor, normalize: bool = True) -> torch.Tens
 
 
 def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_weight: float = 0.0,
-               temperature: float = 1.0, chunk: int = 4096) -> Dict[str, float]:
+               temperature: float = 1.0, chunk: int = 4096, legal_entropy_weight: float = 0.0,
+               per_game: bool = False) -> Dict[str, float]:
     """
     The policy-gradient loss of a batch of games, sent backward (the caller clears the gradients before and
     steps the optimizer after): minus each move's log-probability times its game's group-relative advantage,
     with the sign of the side that made it, averaged over the moves; minus entropy_weight times the mean
-    entropy of the choices (see the module docstring for why that term is needed). The player thinks again
-    about every position, this time with gradients, `chunk` distinct positions at a time. Returns what there
-    is to log.
+    entropy of the choices (see the module docstring for why that term is needed), and minus
+    legal_entropy_weight times their mean entropy over the legal squares alone (the games must have noted
+    them: PlayConfig.legal_squares). per_game: every GAME weighs the same instead of every move, a move
+    counting one over its game's length (GRPO's rule for answers of different lengths; the plain average is
+    the gradient of the expected result, this one leans toward what short games say).
+    The player thinks again about every position, this time with gradients, `chunk` distinct positions at a
+    time. Returns what there is to log.
     """
     advantage = group_advantages(games.result, normalize).flatten()[games.game]
     advantage = torch.where(games.starter, advantage, -advantage)
     moves = games.moves
     stats = {"loss": 0.0, "entropy": 0.0, "moves_with_signal": float((advantage != 0).float().mean()) if moves else 0.0}
+    noted = games.from_allowed is not None
+    if noted:
+        stats["legal_entropy"] = 0.0
+    if legal_entropy_weight > 0 and not noted:
+        raise ValueError("an entropy bonus over the legal moves needs games that noted them (PlayConfig.legal_squares)")
     if moves == 0:
         return stats
+    if per_game:
+        weight = 1.0 / (games.plies.flatten()[games.game].float() * games.result.numel())
+    else:
+        weight = torch.full((moves,), 1.0 / moves, device=games.row.device)
     order = torch.argsort(games.row, stable=True)
     row_sorted = games.row[order]
     for lo in range(0, games.features.size(0), chunk):
@@ -471,13 +593,22 @@ def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_we
         if first == last:
             continue
         take = order[first:last]
+        local = games.row[take] - lo
         h, _ = model.think(games.features[lo:hi])
         choice = Choice(games.choice.from_square[take], games.choice.to_square[take], games.choice.promotion[take])
-        log_prob, entropy = model.log_prob(h[games.row[take] - lo], choice, games.promoted[take], temperature)
-        loss = -(advantage[take] * log_prob).sum() / moves
-        (loss - entropy_weight * entropy.sum() / moves).backward()
+        log_prob, entropy, legal = model.log_prob(
+            h[local], choice, games.promoted[take], temperature,
+            games.from_allowed[lo:hi][local] if noted else None, games.to_allowed[take] if noted else None, games.masked)
+        w = weight[take]
+        loss = -(w * advantage[take] * log_prob).sum()
+        total = loss - entropy_weight * (w * entropy).sum()
+        if legal_entropy_weight > 0:
+            total = total - legal_entropy_weight * (w * legal).sum()
+        total.backward()
         stats["loss"] += float(loss.detach())
-        stats["entropy"] += float(entropy.detach().sum()) / moves
+        stats["entropy"] += float((w * entropy).sum().detach())
+        if noted:
+            stats["legal_entropy"] += float((w * legal).sum().detach())
     return stats
 
 
@@ -535,12 +666,13 @@ def legality(model: Minotaur, inputs, boards: Sequence[chess.Board], chunk: int 
 
 @torch.no_grad()
 def play_random_mover(model: Minotaur, inputs, starts: Sequence[str], rng, max_plies: int = 300,
-                      greedy: bool = True, generator: Optional[torch.Generator] = None) -> Dict[str, float]:
+                      greedy: bool = True, generator: Optional[torch.Generator] = None, mask: bool = False) -> Dict[str, float]:
     """
     The player against an opponent that makes any legal move at random, two games from each starting
     position: one in which the player moves first, one in which the random mover does, so a lopsided position
     cancels out. The player plays its likeliest move (greedy) and loses on the spot if that is against the
-    rules. -> the shares of games won, drawn and lost, the score (won minus lost), and how the games ended.
+    rules (mask: its likeliest legal move). -> the shares of games won, drawn and lost, the score (won minus
+    lost), and how the games ended.
     """
     was_training = model.training
     model.eval()
@@ -557,7 +689,11 @@ def play_random_mover(model: Minotaur, inputs, starts: Sequence[str], rng, max_p
         if mine:
             distinct, which = _distinct([boards[g] for g in mine])
             h, _ = model.think(inputs(distinct))
-            choice = model.choose(h[torch.tensor(which, device=h.device)], generator, greedy=greedy)
+            at = torch.tensor(which, device=h.device)
+            if mask:
+                choice = model.choose(h[at], generator, greedy=greedy, allowed=_legal_tables(distinct, h.device)[at])
+            else:
+                choice = model.choose(h[at], generator, greedy=greedy)
             for g, a, b, c in zip(mine, choice.from_square.tolist(), choice.to_square.tolist(), choice.promotion.tolist()):
                 moves[g] = named_move(boards[g], a, b, c)[0]
         still = []
