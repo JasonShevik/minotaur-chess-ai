@@ -1,0 +1,491 @@
+"""
+Tests for minotaur.py (the player and its self-play) and train_minotaur.py (its training run).
+
+Run with plain Python (no pytest needed):
+
+    python tests/test_minotaur.py
+
+Small players on the CPU. They check that two squares name exactly the moves the rules allow, in Labyrinth's
+frame; that the board vector is the one Labyrinth's decoder is graded against; that thinking halts each
+position on its own; that the moves drawn and their log-probabilities agree; that self-play follows the rules
+(scripted games: a checkmate, a move against the rules, a draw, a game cut short) and records every move;
+that the group-relative loss is the one written down; that a player learns legal moves from results alone;
+and that a run logs, saves and carries on, on the board and on a Labyrinth encoder's z.
+"""
+import json
+import os
+import random
+import sys
+import tempfile
+import traceback
+from typing import Callable, List
+
+import chess
+import numpy as np
+import torch
+
+import repo_root  # noqa: F401  (first: it puts the repo's root folder, where the code under test is, on sys.path)
+import labyrinth_data as ld
+import labyrinth_jepa_encoder as lje
+import minotaur as mn
+import train_minotaur as tm
+
+NONE = torch.zeros(64, dtype=torch.bool)
+
+
+def random_boards(n: int, seed: int = 0, most: int = 120) -> List[chess.Board]:
+    """Positions from random play, from the usual start and from Chess960 starts, each with a move to make."""
+    rnd = random.Random(seed)
+    boards = []
+    while len(boards) < n:
+        board = chess.Board(chess960=True) if rnd.random() < 0.6 else chess.Board.from_chess960_pos(rnd.randrange(960))
+        board.chess960 = True
+        for _ in range(rnd.randrange(0, most)):
+            moves = list(board.legal_moves)
+            if not moves:
+                break
+            board.push(rnd.choice(moves))
+        if board.legal_moves.count():
+            boards.append(chess.Board(ld.fen_of(board), chess960=True))
+    return boards
+
+
+def special_boards() -> List[chess.Board]:
+    """Castling both ways for both sides, a capture en passant on offer, a pawn about to promote, a Chess960 castle."""
+    fens = ["r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R w KQkq - 4 8",
+            "r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R b KQkq - 4 8",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "rnbqkbnr/pppp1ppp/8/8/3Pp3/5N2/PPP1PPPP/RNBQKB1R b KQkq d3 0 2",
+            "4k3/P7/8/8/8/8/7p/4K3 w - - 0 1",
+            "4k3/P7/8/8/8/8/7p/4K3 b - - 0 1",
+            "bnrqkrnb/pppppppp/8/8/8/8/PPPPPPPP/BNRQKRNB w KQkq - 0 1",
+            "1r2k1r1/8/8/8/8/8/8/1R2K1R1 w KQkq - 0 1"]
+    return [chess.Board(ld.normalize_fen(fen), chess960=True) for fen in fens]
+
+
+class Scripted:
+    """A stand-in for the player that names the moves it is told to, ply by ply (one list of moves a ply:
+    one move for every game, or one a game)."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.config = mn.MinotaurConfig(mn.BOARD_DIM)
+        self.training = False
+        self.ply = 0
+
+    def eval(self):
+        return self
+
+    def train(self, mode: bool = True):
+        return self
+
+    def think(self, x):
+        return x, torch.full((x.size(0),), 3, dtype=torch.long)
+
+    def choose(self, h, generator=None, greedy=False, temperature=1.0):
+        moves = self.script[self.ply]
+        self.ply += 1
+        if len(moves) == 1:
+            moves = moves * h.size(0)
+        assert len(moves) == h.size(0), "one move a game still going"
+        a, b, c = zip(*moves)
+        return mn.Choice(torch.tensor(a), torch.tensor(b), torch.tensor(c))
+
+
+def sq(name: str, white: bool = True) -> int:
+    """A square by name, in the frame of the side to move."""
+    return chess.parse_square(name) ^ (0 if white else 56)
+
+
+# ##### ##### ##### ##### #####
+#   Tests
+
+
+def test_two_squares_name_exactly_the_legal_moves():
+    boards = random_boards(150, seed=3) + special_boards()
+    seen = {"castling": 0, "promotion": 0, "en passant": 0}
+    for board in boards:
+        legal = set(ld.legal_codes(board))
+        named = {a * 64 + b for a in range(64) for b in range(64) if mn.named_move(board, a, b)[0] is not None}
+        assert named == legal, board.fen()
+        for move in board.legal_moves:
+            seen["castling"] += board.is_castling(move)
+            seen["promotion"] += move.promotion is not None
+            seen["en passant"] += board.is_en_passant(move)
+        assert mn.named_move(board, 12, 12) == (None, False), "a square to itself is no move"
+    assert min(seen.values()) > 0, seen
+    # a promotion: the third choice picks the piece, and counts only there
+    board = chess.Board("4k3/P7/8/8/8/8/7p/4K3 w - - 0 1", chess960=True)
+    for i, piece in enumerate(mn.PROMOTIONS):
+        move, promotes = mn.named_move(board, sq("a7"), sq("a8"), i)
+        assert promotes and move == chess.Move(chess.A7, chess.A8, promotion=piece)
+    assert mn.named_move(board, sq("e1"), sq("e2"), 2) == (chess.Move(chess.E1, chess.E2), False)
+    black = chess.Board("4k3/P7/8/8/8/8/7p/4K3 b - - 0 1", chess960=True)
+    move, promotes = mn.named_move(black, sq("h2", False), sq("h1", False), 3)
+    assert promotes and move == chess.Move(chess.H2, chess.H1, promotion=chess.KNIGHT), "the other side's frame is the board upside down"
+    # castling is the king to its own rook's square; the king's two-square step is not a move here
+    board = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", chess960=True)
+    assert board.is_castling(mn.named_move(board, sq("e1"), sq("h1"))[0]) and board.is_castling(mn.named_move(board, sq("e1"), sq("a1"))[0])
+    assert mn.named_move(board, sq("e1"), sq("g1"))[0] is None and mn.named_move(board, sq("e1"), sq("c1"))[0] is None
+    # an empty square, the other side's piece
+    assert mn.named_move(board, sq("d4"), sq("d5"))[0] is None and mn.named_move(board, sq("e8"), sq("e7"))[0] is None
+
+
+def test_the_board_vector_is_what_the_decoder_is_graded_on():
+    boards = random_boards(120, seed=5) + special_boards()
+    graphs = ld.pack_views([ld.build_views(ld.fen_of(b), NONE)[0] for b in boards])
+    classes = torch.from_numpy(np.stack([mn.square_classes_of(b) for b in boards]))
+    assert torch.equal(classes, lje.square_classes(graphs)), "square for square, the graph's node features"
+    assert int((classes == lje.SQUARE_CLASSES - 1).sum()) == 2, "the two en passant squares on offer"
+    # a pawn that moved two squares with nothing able to capture it leaves no en passant square
+    board = chess.Board(chess960=True)
+    board.push_san("e4")
+    assert board.ep_square is not None and (mn.square_classes_of(board) == lje.SQUARE_CLASSES - 1).sum() == 0
+    x = mn.BoardInput("cpu")(boards)
+    assert x.shape == (len(boards), mn.BOARD_DIM) == (len(boards), 64 * 14 + 4)
+    assert torch.equal(x[:, :-4].view(len(boards), 64, 14).argmax(-1), classes) and torch.all(x[:, :-4].sum(1) == 64)
+    both = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1", chess960=True)
+    assert mn.castling_rights_of(both).tolist() == [0, 1, 1, 0]
+    both.turn = chess.BLACK
+    assert mn.castling_rights_of(both).tolist() == [1, 0, 0, 1], "the side to move first"
+
+
+def test_thinking_halts_each_position_on_its_own():
+    torch.manual_seed(0)
+    x = mn.BoardInput("cpu")(random_boards(24, seed=7))
+    config = mn.MinotaurConfig(mn.BOARD_DIM, hidden=64, think_max=12, think_tolerance=0.02, head_hidden=32)
+    model = mn.Minotaur(config)
+    h, steps = model.think(x)
+    assert h.shape == (24, 64) and steps.min() >= 1 and steps.max() < 12, "an untrained player settles within a few steps"
+    for i in (0, 5, 23):                                    # alone or in a batch: the same state after the same steps
+        alone, took = model.think(x[i:i + 1])
+        assert int(took) == int(steps[i]) and torch.allclose(alone[0], h[i], atol=1e-5)
+    # the tolerance decides: one step when anything counts as settled, every step when nothing does
+    model.config.think_tolerance = 1e9
+    assert model.think(x)[1].tolist() == [1] * 24
+    model.config.think_tolerance = 0.0
+    never, steps = model.think(x)
+    assert steps.tolist() == [12] * 24
+    # stopping at a looser tolerance is the same state as running that many steps
+    model.config.think_tolerance = 0.05
+    loose, took = model.think(x)
+    assert took.max() < 12 and len(set(took.tolist())) >= 1
+    model.config.think_tolerance = 0.0
+    for count in set(took.tolist()):
+        model.config.think_max = count
+        rows = took == count
+        assert torch.allclose(model.think(x[rows])[0], loose[rows], atol=1e-5)
+    # the refined state carries gradient back to every part that made it
+    model.config.think_max, model.config.think_tolerance = 12, 0.02
+    model.think(x)[0].sum().backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in list(model.cell.parameters()) + list(model.enter.parameters()))
+
+
+def test_moves_are_drawn_from_the_distributions_they_are_scored_by():
+    torch.manual_seed(1)
+    x = mn.BoardInput("cpu")(random_boards(40, seed=9))
+    for given in (True, False):
+        model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=64, head_hidden=32, to_given_from=given))
+        h, _ = model.think(x)
+        table = model.move_table(h)
+        assert table.shape == (40, 4096) and torch.allclose(table.sum(1), torch.ones(40), atol=1e-5)
+        first = torch.softmax(model.from_logits(h), -1)
+        assert torch.allclose(table.view(40, 64, 64).sum(2), first, atol=1e-5)
+        if not given:                                       # separate choices: the table is their product
+            second = torch.softmax(model.to_logits(h, torch.zeros(40, dtype=torch.long)), -1)
+            assert torch.allclose(table.view(40, 64, 64), first[:, :, None] * second[:, None, :], atol=1e-6)
+        else:                                               # the second choice depends on the first
+            assert not torch.allclose(model.to_logits(h, torch.zeros(40, dtype=torch.long)),
+                                      model.to_logits(h, torch.full((40,), 9)))
+        g = torch.Generator().manual_seed(4)
+        drawn = model.choose(h, g)
+        again = model.choose(h, torch.Generator().manual_seed(4))
+        assert torch.equal(drawn.from_square, again.from_square) and torch.equal(drawn.to_square, again.to_square)
+        nothing = torch.zeros(40, dtype=torch.bool)
+        log_prob, entropy = model.log_prob(h, drawn, nothing)
+        pair = (drawn.from_square * 64 + drawn.to_square)[:, None]
+        assert torch.allclose(log_prob, table.gather(1, pair).squeeze(1).log(), atol=1e-4), "the table's probability of the pair"
+        with_piece, _ = model.log_prob(h, drawn, ~nothing)
+        piece = torch.log_softmax(model.promotion_logits(h, drawn.from_square, drawn.to_square), -1).gather(1, drawn.promotion[:, None]).squeeze(1)
+        assert torch.allclose(with_piece, log_prob + piece, atol=1e-5), "the promotion choice counts only where it was used"
+        assert entropy.shape == (40,) and bool((entropy > 0).all()) and bool((entropy <= 2 * np.log(64) + 1e-4).all())
+        likeliest = model.choose(h, greedy=True)
+        assert torch.equal(likeliest.from_square, model.from_logits(h).argmax(-1))
+        assert torch.equal(likeliest.to_square, model.to_logits(h, likeliest.from_square).argmax(-1))
+        # drawn often enough, the first squares follow their distribution
+        many = torch.cat([model.choose(h[:1].expand(4000, -1), g).from_square for _ in range(5)])
+        share = torch.bincount(many, minlength=64).float() / many.numel()
+        assert (share - first[0]).abs().max() < 0.02
+        # a temperature sharpens or flattens them
+        cold = model.log_prob(h, likeliest, nothing, temperature=0.25)[0]
+        assert bool((cold >= model.log_prob(h, likeliest, nothing)[0] - 1e-5).all())
+
+
+def test_self_play_follows_the_rules_and_records_every_move():
+    inputs = mn.BoardInput("cpu")
+    start = chess.Board(chess960=True)
+    fen = ld.fen_of(start)
+
+    # ---- the fool's mate, in every game of the group: the side that moved first is mated ----
+    mate = [[(sq("f2"), sq("f3"), 0)], [(sq("e7", False), sq("e5", False), 0)],
+            [(sq("g2"), sq("g4"), 0)], [(sq("d8", False), sq("h4", False), 0)]]
+    games = mn.play_games(Scripted(mate), inputs, [fen], mn.PlayConfig(group=3, max_plies=50))
+    assert games.result.tolist() == [[-1.0] * 3] and games.end.tolist() == [[mn.CHECKMATE] * 3] and games.plies.tolist() == [[4] * 3]
+    assert games.moves == 12 and bool(games.legal.all()) and not bool(games.promoted.any())
+    assert games.features.shape == (4, mn.BOARD_DIM), "three games in the same position: the player is shown it once"
+    assert games.row.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3] and games.game.tolist() == [0, 1, 2] * 4
+    assert games.starter.tolist() == [True] * 3 + [False] * 3 + [True] * 3 + [False] * 3
+    board = start.copy()
+    for ply, row in enumerate(games.features):              # each row is the position as it stood before the move
+        assert torch.equal(row, inputs([board])[0])
+        board.push(mn.named_move(board, *mate[ply][0])[0])
+    assert games.think_steps.tolist() == [3] * 4
+
+    # ---- a move against the rules loses on the spot: here the second player's, so the first one wins ----
+    foul = [[(sq("e2"), sq("e4"), 0)], [(sq("e7", False), sq("e4", False), 0)]]
+    games = mn.play_games(Scripted(foul), inputs, [fen], mn.PlayConfig(group=2, max_plies=50))
+    assert games.result.tolist() == [[1.0, 1.0]] and games.end.tolist() == [[mn.ILLEGAL] * 2] and games.plies.tolist() == [[2, 2]]
+    assert games.legal.tolist() == [True, True, False, False]
+
+    # ---- games of one group part ways: one fouls at once, one fouls later, one is cut short ----
+    apart = [[(0, 0, 0), (sq("e2"), sq("e4"), 0), (sq("d2"), sq("d4"), 0)],
+             [(sq("e7", False), sq("e5", False), 0), (sq("d7", False), sq("d5", False), 0)],
+             [(sq("a1"), sq("a5"), 0), (sq("c2"), sq("c4"), 0)],
+             [(sq("d5", False), sq("c4", False), 0)]]
+    games = mn.play_games(Scripted(apart), inputs, [fen], mn.PlayConfig(group=3, max_plies=4))
+    assert games.result.tolist() == [[-1.0, -1.0, 0.0]]
+    assert games.end.tolist() == [[mn.ILLEGAL, mn.ILLEGAL, mn.CAP]] and games.plies.tolist() == [[1, 3, 4]]
+    assert games.game.tolist() == [0, 1, 2, 1, 2, 1, 2, 2] and games.legal.tolist() == [False, True, True, True, True, False, True, True]
+    assert games.features.size(0) == 1 + 2 + 2 + 1, "the games stand in different positions after the first move"
+    s = mn.summary(games, think_max=3)
+    assert s["games"] == 3 and s["moves"] == 8 and abs(s["plies_per_game"] - 8 / 3) < 1e-6
+    assert abs(s["first_move_legal"] - 2 / 3) < 1e-6 and abs(s["moves_legal"] - 6 / 8) < 1e-6
+    assert abs(s["end_illegal_move"] - 2 / 3) < 1e-6 and abs(s["end_still_going"] - 1 / 3) < 1e-6
+    assert s["groups_with_signal"] == 1.0 and s["think_at_cap"] == 1.0 and abs(s["decisive"] - 2 / 3) < 1e-6
+
+    # ---- draws: stalemate, and a position repeated three times ----
+    stale = ld.fen_of(chess.Board("7k/5K2/8/6Q1/8/8/8/8 w - - 0 1", chess960=True))
+    games = mn.play_games(Scripted([[(sq("g5"), sq("g6"), 0)]]), inputs, [stale], mn.PlayConfig(group=1, max_plies=10))
+    assert games.result.tolist() == [[0.0]] and games.end.tolist() == [[mn.STALEMATE]]
+    shuffle = [[(sq("g1"), sq("f3"), 0)], [(sq("g8", False), sq("f6", False), 0)],
+               [(sq("f3"), sq("g1"), 0)], [(sq("f6", False), sq("g8", False), 0)]] * 2
+    games = mn.play_games(Scripted(shuffle), inputs, [fen], mn.PlayConfig(group=1, max_plies=50))
+    assert games.result.tolist() == [[0.0]] and games.end.tolist() == [[mn.REPETITION]] and games.plies.tolist() == [[8]]
+
+    # ---- two starting positions, the second with the other side to move: groups stay apart ----
+    black = ld.fen_of(chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", chess960=True))
+    two = [[(sq("e2"), sq("e4"), 0)] * 2 + [(sq("e7", False), sq("e5", False), 0)] * 2, [(0, 0, 0)]]
+    games = mn.play_games(Scripted(two), inputs, [fen, black], mn.PlayConfig(group=2, max_plies=10))
+    assert games.result.tolist() == [[1.0, 1.0], [1.0, 1.0]] and games.features.size(0) == 2 + 2
+
+    # ---- an untrained player, drawing its own moves: nearly every game is lost by its first move ----
+    torch.manual_seed(0)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=32, head_hidden=32))
+    starts = [ld.fen_of(b) for b in random_boards(6, seed=11)]
+    games = mn.play_games(model, inputs, starts, mn.PlayConfig(group=8, max_plies=6), torch.Generator().manual_seed(0))
+    assert games.result.shape == (6, 8) and games.features.size(0) >= 6
+    lost_at_once = (games.end == mn.ILLEGAL) & (games.plies == 1)
+    assert bool((games.result[lost_at_once] == -1).all()) and float(lost_at_once.float().mean()) > 0.8
+    assert model.training, "the player is handed back in training mode"
+    # replayed from the record, every game is what the record says
+    for g in range(48):
+        board = chess.Board(starts[g // 8], chess960=True)
+        rows = (games.game == g).nonzero().squeeze(1).tolist()
+        assert len(rows) == int(games.plies.flatten()[g])
+        for count, r in enumerate(rows):
+            assert torch.equal(games.features[games.row[r]], inputs([board])[0]) and bool(games.starter[r]) == (count % 2 == 0)
+            move, promotes = mn.named_move(board, int(games.choice.from_square[r]), int(games.choice.to_square[r]), int(games.choice.promotion[r]))
+            assert (move is not None) == bool(games.legal[r]) and promotes == bool(games.promoted[r])
+            if move is None:
+                assert r == rows[-1] and int(games.end.flatten()[g]) == mn.ILLEGAL
+                assert float(games.result.flatten()[g]) == (-1.0 if count % 2 == 0 else 1.0)
+            else:
+                board.push(move)
+
+
+def test_a_game_is_judged_against_its_own_group():
+    result = torch.tensor([[-1.0, -1.0, -1.0, 1.0], [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, -1.0, 0.0]])
+    plain = mn.group_advantages(result, normalize=False)
+    assert torch.allclose(plain, torch.tensor([[-0.5, -0.5, -0.5, 1.5], [0.0] * 4, [1.0, 0.0, -1.0, 0.0]]))
+    scaled = mn.group_advantages(result)
+    assert torch.allclose(scaled.mean(1), torch.zeros(3), atol=1e-6) and torch.all(scaled[1] == 0), "a group that ended alike teaches nothing"
+    assert torch.allclose(scaled[[0, 2]].std(1, unbiased=False), torch.ones(2), atol=1e-5)
+    assert torch.allclose(scaled[0], torch.tensor([-1.0, -1.0, -1.0, 3.0]) / 3 ** 0.5, atol=1e-5), "the one game that won stands out"
+
+    # the loss: minus log-probability times the game's advantage, with the sign of the side that moved
+    torch.manual_seed(2)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=48, head_hidden=32))
+    features = mn.BoardInput("cpu")(random_boards(5, seed=13))
+    rows = torch.tensor([0, 0, 1, 2, 3, 3, 4])
+    choice = mn.Choice(torch.tensor([8, 9, 52, 12, 1, 6, 48]), torch.tensor([16, 25, 36, 28, 18, 21, 56]), torch.tensor([0, 1, 2, 3, 0, 1, 2]))
+    games = mn.Games(features=features, think_steps=torch.full((5,), 2), row=rows, choice=choice,
+                     promoted=torch.tensor([False] * 6 + [True]), game=torch.tensor([0, 1, 0, 1, 2, 3, 3]),
+                     starter=torch.tensor([True, True, False, False, True, True, False]), legal=torch.ones(7, dtype=torch.bool),
+                     result=torch.tensor([[1.0, -1.0], [0.0, 1.0]]), end=torch.zeros(2, 2, dtype=torch.long),
+                     plies=torch.tensor([[2, 2], [1, 2]]))
+    h, _ = model.think(features)
+    log_prob, _ = model.log_prob(h[rows], choice, games.promoted)
+    advantage = torch.tensor([1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0])       # games 0-3: +1, -1, -1, +1; the second player's negated
+    wanted = -(advantage * log_prob).sum() / 7
+    target = float(wanted.detach())
+    expected = torch.autograd.grad(wanted, list(model.parameters()), allow_unused=True)
+    for chunk in (4096, 2, 1):
+        model.zero_grad()
+        stats = mn.learn_from(model, games, chunk=chunk)
+        assert abs(stats["loss"] - target) < 1e-5 and stats["moves_with_signal"] == 1.0
+        for p, e in zip(model.parameters(), expected):
+            if e is not None:
+                assert torch.allclose(p.grad, e, atol=1e-5), "the same gradient however the positions are split up"
+    model.zero_grad()
+    bonus = mn.learn_from(model, games, entropy_weight=0.1)
+    assert bonus["entropy"] > 0 and abs(bonus["loss"] - target) < 1e-5
+    # games that all ended alike leave no gradient
+    games.result = torch.zeros(2, 2)
+    model.zero_grad()
+    assert mn.learn_from(model, games)["moves_with_signal"] == 0.0
+    assert all(p.grad is None or float(p.grad.abs().sum()) == 0 for p in model.parameters())
+
+
+def test_a_player_learns_legal_moves_from_results_alone():
+    torch.manual_seed(0)
+    inputs = mn.BoardInput("cpu")
+    boards = random_boards(4, seed=17, most=30)
+    starts = [ld.fen_of(b) for b in boards]
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=64, head_hidden=64))
+    before = mn.legality(model, inputs, boards)
+    assert before["legal_mass"] < 0.05, "an untrained player rarely names a legal move"
+    opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+    generator = torch.Generator().manual_seed(0)
+    play = mn.PlayConfig(group=32, max_plies=4)
+    for _ in range(400):
+        games = mn.play_games(model, inputs, starts, play, generator)
+        opt.zero_grad()
+        if mn.learn_from(model, games)["moves_with_signal"] > 0:
+            opt.step()
+    after = mn.legality(model, inputs, boards)
+    assert after["legal_mass"] > 0.5 and after["legal_mass"] > 10 * before["legal_mass"], (before, after)
+    assert set(after) == {"legal_mass", "greedy_legal", "think_steps"} and 0 <= after["greedy_legal"] <= 1
+
+
+def test_the_random_mover_is_a_fair_yardstick():
+    inputs = mn.BoardInput("cpu")
+    torch.manual_seed(0)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=32, head_hidden=32))
+    starts = [ld.fen_of(b) for b in random_boards(10, seed=19)]
+    out = mn.play_random_mover(model, inputs, starts, random.Random(0), max_plies=20)
+    assert abs(out["won"] + out["drawn"] + out["lost"] - 1) < 1e-9 and abs(out["score"] - (out["won"] - out["lost"])) < 1e-9
+    assert out["lost_by_illegal_move"] > 0.8 and out["lost"] >= out["lost_by_illegal_move"], "an untrained player fouls"
+    # a player that mates in one wins the game it starts and can still be beaten in the other
+    mate_in_one = ld.fen_of(chess.Board("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1", chess960=True))
+    script = [[(sq("a1"), sq("a8"), 0)], [(0, 0, 0)]]
+    out = mn.play_random_mover(Scripted(script), inputs, [mate_in_one], random.Random(0), max_plies=20)
+    assert out["won"] == 0.5 and out["won_by_checkmate"] == 0.5 and out["lost_by_illegal_move"] == 0.5
+
+
+def make_cache(folder: str) -> str:
+    fens = sorted({ld.fen_of(b) for b in random_boards(300, seed=23, most=60)})
+    path = os.path.join(folder, "fens.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(fens))
+    cache = os.path.join(folder, "cache")
+    ld.build_position_cache_from_file(path, cache, val_fraction=0.3, test_fraction=0.0, verbose=False)
+    return cache
+
+
+def test_a_run_logs_saves_and_carries_on():
+    with tempfile.TemporaryDirectory() as folder:
+        cache = make_cache(folder)
+        out = os.path.join(folder, "run")
+        lines: List[str] = []
+        base = dict(out_dir=out, cache_dir=cache, positions=6, group=4, max_plies=6, hidden=32, think_max=6, steps=6,
+                    log_every=2, eval_every=3, eval_positions=20, eval_games=6, checkpoint_every=2, snapshot_every=3, device="cpu")
+        first = tm.train(tm.RunConfig(**base, stop_at_step=3), log=lines.append)
+        assert first["steps"] == 3 and first["stopped"] and first["games"] == 3 * 24
+        assert any("stopped at step 3 as planned" in line for line in lines)
+        history = [json.loads(line) for line in open(os.path.join(out, "history.jsonl"))]
+        assert [(e["kind"], e["step"]) for e in history] == [("eval", 0), ("train", 2), ("train", 3), ("eval", 3)]
+        for key in ("moves_legal", "first_move_legal", "plies_per_game", "groups_with_signal", "think_steps", "think_at_cap",
+                    "end_illegal_move", "end_checkmate", "loss", "games_per_second"):
+            assert key in history[1], key
+        for key in ("legal_mass", "greedy_legal", "random_won", "random_lost_by_illegal_move", "random_score"):
+            assert key in history[0], key
+        assert os.path.exists(os.path.join(out, "snapshots", "step_0000003.pt"))
+        player = tm.load_player(os.path.join(out, "last.pt"), "cpu")
+        assert player.config.input_dim == mn.BOARD_DIM and player.config.hidden == 32
+
+        # the same command carries on, and ends where one uninterrupted run ends
+        second = tm.train(tm.RunConfig(**base), log=lines.append)
+        assert second["steps"] == 6 and not second["stopped"] and second["games"] == 6 * 24
+        assert any("carrying on from step 3" in line for line in lines)
+        whole = tm.train(tm.RunConfig(**{**base, "out_dir": os.path.join(folder, "whole")}), log=lambda line: None)
+        a = tm.load_player(os.path.join(out, "last.pt"), "cpu").state_dict()
+        b = tm.load_player(os.path.join(folder, "whole", "last.pt"), "cpu").state_dict()
+        assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a), "stopping and carrying on changes nothing"
+        assert whole["final"].keys() == second["final"].keys()
+        # a finished run started again does nothing; other settings are refused
+        assert tm.train(tm.RunConfig(**base), log=lines.append)["steps"] == 6
+        try:
+            tm.train(tm.RunConfig(**{**base, "group": 8}), log=lines.append)
+            raise AssertionError("another group size carried on in the same folder")
+        except ValueError as error:
+            assert "group" in str(error)
+        # the stop switch saves and closes
+        stopped = tm.train(tm.RunConfig(**{**base, "out_dir": os.path.join(folder, "stopped")}), log=lines.append, stop=lambda: True)
+        assert stopped["stopped"] and stopped["steps"] == 1 and os.path.exists(os.path.join(folder, "stopped", "last.pt"))
+
+
+def test_a_run_on_a_labyrinth_encoders_z():
+    import test_jepa_encoder as tje
+    with tempfile.TemporaryDirectory() as folder:
+        cache = make_cache(folder)
+        torch.manual_seed(0)
+        config = tje.small_config("squares")
+        jepa = lje.LabyrinthJEPA(config)
+        snapshot = os.path.join(folder, "labyrinth.pt")
+        torch.save({"jepa_config": config.to_dict(), "model": jepa.state_dict()}, snapshot)
+        boards = random_boards(9, seed=29)
+        inputs = mn.LabyrinthInput.from_checkpoint(snapshot, "cpu", batch_size=4)
+        z = inputs(boards)
+        graphs = ld.pack_views([ld.build_views(ld.fen_of(b), NONE)[0] for b in boards])
+        jepa.eval()
+        with torch.no_grad():
+            assert torch.allclose(z, jepa.target(graphs).z, atol=1e-5), "the target encoder's z, whatever the batches"
+            online = mn.LabyrinthInput.from_checkpoint(snapshot, "cpu", which="online")(boards)
+            assert torch.allclose(online, jepa.encoder(graphs).z, atol=1e-5)
+        assert z.shape == (9, config.z_dim) == (9, inputs.dim) and not any(p.requires_grad for p in inputs.encoder.parameters())
+        lines: List[str] = []
+        run = tm.RunConfig(out_dir=os.path.join(folder, "run"), cache_dir=cache, input="z", encoder=snapshot, positions=4,
+                           group=4, max_plies=4, hidden=32, think_max=6, steps=2, log_every=1, eval_every=2,
+                           eval_positions=10, eval_games=4, device="cpu")
+        done = tm.train(run, log=lines.append)
+        assert done["steps"] == 2 and "legal_mass" in done["final"] and any("Minotaur on z (64 values" in line for line in lines)
+        assert tm.load_player(os.path.join(folder, "run", "last.pt"), "cpu").config.input_dim == config.z_dim
+        try:
+            tm.train(tm.RunConfig(out_dir=os.path.join(folder, "none"), cache_dir=cache, input="z"), log=lines.append)
+            raise AssertionError("z without an encoder")
+        except ValueError:
+            pass
+
+
+# ##### ##### ##### ##### #####
+#   Runner
+
+def main() -> int:
+    tests: List[Callable[[], None]] = [
+        obj for name, obj in sorted(globals().items()) if name.startswith("test_") and callable(obj)
+    ]
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print(f"  PASS  {test.__name__}")
+        except Exception:
+            failed += 1
+            print(f"  FAIL  {test.__name__}")
+            traceback.print_exc()
+    print(f"\n{len(tests) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
