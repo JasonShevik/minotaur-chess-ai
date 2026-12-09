@@ -555,9 +555,19 @@ def group_advantages(result: torch.Tensor, normalize: bool = True) -> torch.Tens
     return torch.where(spread > 0, centred / spread.clamp_min(1e-8), torch.zeros_like(centred))
 
 
+def moves_to_end(games: Games) -> torch.Tensor:
+    """[S] how many more moves each move's game went on for after it: 0 for a game's last move."""
+    order = torch.argsort(games.game, stable=True)              # each game's moves together, in the order played
+    game = games.game[order]
+    count = torch.bincount(game, minlength=games.result.numel())
+    index = torch.empty_like(games.game)
+    index[order] = torch.arange(game.numel(), device=game.device) - (torch.cumsum(count, 0) - count)[game]
+    return count[games.game] - 1 - index
+
+
 def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_weight: float = 0.0,
                temperature: float = 1.0, chunk: int = 4096, legal_entropy_weight: float = 0.0,
-               per_game: bool = False) -> Dict[str, float]:
+               per_game: bool = False, credit_decay: float = 1.0) -> Dict[str, float]:
     """
     The policy-gradient loss of a batch of games, sent backward (the caller clears the gradients before and
     steps the optimizer after): minus each move's log-probability times its game's group-relative advantage,
@@ -567,12 +577,19 @@ def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_we
     them: PlayConfig.legal_squares). per_game: every GAME weighs the same instead of every move, a move
     counting one over its game's length (GRPO's rule for answers of different lengths; the plain average is
     the gradient of the expected result, this one leans toward what short games say).
+    credit_decay below 1: a move's share of its game's result falls off with its distance from the game's end,
+    credit_decay ** (moves the game went on for after it), scaled so that the moves' shares average 1: the last
+    moves of a game, which settled it, answer for it more than its first (the discount of reinforcement
+    learning, on a result that comes only at the end). 1: every move of a game answers for it alike.
     The player thinks again about every position, this time with gradients, `chunk` distinct positions at a
     time. Returns what there is to log.
     """
     advantage = group_advantages(games.result, normalize).flatten()[games.game]
     advantage = torch.where(games.starter, advantage, -advantage)
     moves = games.moves
+    if credit_decay < 1.0 and moves:
+        share = float(credit_decay) ** moves_to_end(games).float()
+        advantage = advantage * share * (moves / share.sum())
     stats = {"loss": 0.0, "entropy": 0.0, "moves_with_signal": float((advantage != 0).float().mean()) if moves else 0.0}
     noted = games.from_allowed is not None
     if noted:

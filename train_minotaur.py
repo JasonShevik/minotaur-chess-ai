@@ -66,6 +66,8 @@ class RunConfig:
     legal_entropy_weight: float = 0.0    # a bonus on the entropy over the legal moves alone, with no mask: it spreads
                                      # the choice among legal moves and gives nothing for weight on the others
     per_game: bool = False           # every game weighs the same in the loss, instead of every move
+    credit_decay: float = 1.0        # below 1: a move answers for its game's result less the further it was from the
+                                     # game's end (this to the power of the moves that followed it)
     entropy_weight: float = 0.1      # the bonus on the entropy of the player's choices. On the board, 128 x 16 games
                                      # a step: 0.05 and under, the player settles on one move for every position
                                      # within 100 steps and stops learning; 0.1 reaches 93% legal moves in 600 steps
@@ -171,7 +173,7 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         step, games_played, moves_made = 0, 0, 0
         if os.path.exists(last_path):
             ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
-            before = {k: v for k, v in ckpt["run"].items() if k not in CHANGEABLE}
+            before = {k: v for k, v in {**RunConfig("", "").to_dict(), **ckpt["run"]}.items() if k not in CHANGEABLE}
             now = {k: v for k, v in run.to_dict().items() if k not in CHANGEABLE}
             if before != now:
                 changed = sorted(k for k in now if before.get(k) != now[k])
@@ -226,7 +228,8 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             games = mn.play_games(model, inputs, starts, play, generator)
             opt.zero_grad(set_to_none=True)
             learned = mn.learn_from(model, games, run.normalize_advantages, run.entropy_weight, run.temperature,
-                                    legal_entropy_weight=run.legal_entropy_weight, per_game=run.per_game)
+                                    legal_entropy_weight=run.legal_entropy_weight, per_game=run.per_game,
+                                    credit_decay=run.credit_decay)
             if learned["moves_with_signal"] > 0:
                 if run.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), run.grad_clip)
@@ -277,6 +280,9 @@ def main() -> None:
     parser.add_argument("--plain-advantages", action="store_false", dest="normalize_advantages",
                         help="a game's result minus its group's mean, not divided by the group's spread")
     parser.add_argument("--entropy-weight", type=float, default=RunConfig.entropy_weight)
+    parser.add_argument("--credit-decay", type=float, default=RunConfig.credit_decay,
+                        help="below 1: a move answers for its game's result less the further it was from the game's end "
+                             "(this to the power of the moves that followed it), e.g. 0.97")
     parser.add_argument("--legal-entropy-weight", type=float, default=RunConfig.legal_entropy_weight,
                         help="a bonus on the entropy over the legal moves alone (no mask: a foul still loses)")
     parser.add_argument("--mask-illegal", action="store_true", help="the player can only name legal moves")

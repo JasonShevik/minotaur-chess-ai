@@ -448,6 +448,21 @@ def test_the_mask_and_the_entropy_over_legal_moves():
         assert abs(stats["legal_entropy"] - stats["entropy"]) < 1e-6, "under the mask the two are one"
         model.zero_grad()
         assert abs(mn.learn_from(model, games, chunk=chunk, per_game=True)["loss"] - per_game) < 1e-5
+
+    # a move's share of its game's result can fall off with its distance from the game's end
+    to_end = mn.moves_to_end(games)
+    for g in range(games.result.numel()):
+        mine = (games.game == g).nonzero().flatten()           # a game's moves, in the order played
+        assert to_end[mine].tolist() == list(range(len(mine) - 1, -1, -1)) and len(mine) == int(games.plies.flatten()[g])
+    share = 0.9 ** to_end.float()
+    share = share * games.moves / share.sum()
+    assert abs(float(share.mean()) - 1.0) < 1e-5 and float(share.max()) > 1.0
+    decayed = float((-(share * advantage * log_prob).sum() / games.moves).detach())
+    for chunk in (4096, 3):
+        model.zero_grad()
+        assert abs(mn.learn_from(model, games, chunk=chunk, credit_decay=0.9)["loss"] - decayed) < 1e-5
+    model.zero_grad()
+    assert abs(mn.learn_from(model, games, credit_decay=1.0)["loss"] - per_move) < 1e-5
     assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in model.parameters())
 
     # ---- without the mask the legal squares can be noted all the same, for the entropy over them ----
