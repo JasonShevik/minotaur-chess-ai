@@ -10,7 +10,8 @@ frame; that the board vector is the one Labyrinth's decoder is graded against; t
 position on its own; that the moves drawn and their log-probabilities agree; that self-play follows the rules
 (scripted games: a checkmate, a move against the rules, a draw, a game cut short) and records every move;
 that the group-relative loss is the one written down; that with the mask on only legal moves are named and
-scored, and that the entropy over the legal moves alone is what it says; that a player learns legal moves from
+scored, and that the entropy over the legal moves alone is what it says; that a draw can be made to cost both
+sides; that steps drawn at random are the steps the player is graded on; that a player learns legal moves from
 results alone; and that a run logs, saves and carries on, on the board and on a Labyrinth encoder's z.
 """
 import json
@@ -180,6 +181,33 @@ def test_thinking_halts_each_position_on_its_own():
     model.config.think_max, model.config.think_tolerance = 12, 0.02
     model.think(x)[0].sum().backward()
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in list(model.cell.parameters()) + list(model.enter.parameters()))
+    # steps set from outside: exactly that many on each position, whatever its state does or think_max says
+    with torch.no_grad():
+        settled, took = model.think(x)
+        again, given = model.think(x, took)
+        assert torch.equal(given, took) and torch.allclose(again, settled, atol=1e-5), "the steps it halts at, asked for outright"
+        counts = torch.tensor([0, 1, 2, 5, 20, 3] * 4)
+        forced, given = model.think(x, counts)
+        assert torch.equal(given, counts)
+        position = model.enter(model.norm(x))
+        for i in range(6):
+            h = torch.tanh(model.start(position[i:i + 1]))
+            for _ in range(int(counts[i])):
+                h = model.cell(position[i:i + 1], h)
+            assert torch.allclose(forced[i], h[0], atol=1e-5), "each position on its own count"
+        assert not torch.allclose(forced[4], forced[3], atol=1e-4), "twenty steps, past think_max, are not five"
+        many = torch.randn(600, mn.BOARD_DIM)                   # a large batch works only on the positions with steps left
+        counts = torch.randint(0, 9, (600,), generator=torch.Generator().manual_seed(1))
+        whole = model.think(many, counts)[0]
+        assert torch.allclose(whole[:300], model.think(many[:300], counts[:300])[0], atol=1e-5)
+        assert torch.allclose(whole[300:], model.think(many[300:], counts[300:])[0], atol=1e-5)
+    model.zero_grad()
+    model.think(many, counts)[0].sum().backward()
+    assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) and p.grad.abs().sum() > 0 for p in model.cell.parameters())
+    counts = torch.tensor([0, 1, 2, 5, 20, 3] * 4)
+    model.zero_grad()
+    model.think(x, counts)[0].sum().backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in model.cell.parameters())
 
 
 def test_moves_are_drawn_from_the_distributions_they_are_scored_by():
@@ -346,6 +374,115 @@ def test_a_game_is_judged_against_its_own_group():
     model.zero_grad()
     assert mn.learn_from(model, games)["moves_with_signal"] == 0.0
     assert all(p.grad is None or float(p.grad.abs().sum()) == 0 for p in model.parameters())
+
+
+def two_move_games(result: torch.Tensor, features: torch.Tensor) -> mn.Games:
+    """Games of two moves each, one by either side, every move made in the one position of `features`."""
+    count = result.numel()
+    game = torch.arange(count).repeat(2)                        # ply by ply: every game's first move, then its second
+    choice = mn.Choice((torch.arange(2 * count) * 5) % 64, (torch.arange(2 * count) * 11 + 3) % 64, torch.zeros(2 * count, dtype=torch.long))
+    return mn.Games(features=features, think_steps=torch.full((features.size(0),), 2), row=torch.zeros(2 * count, dtype=torch.long),
+                    choice=choice, promoted=torch.zeros(2 * count, dtype=torch.bool), game=game,
+                    starter=torch.arange(2 * count) < count, legal=torch.ones(2 * count, dtype=torch.bool), result=result,
+                    end=torch.zeros_like(result, dtype=torch.long), plies=torch.full_like(result, 2, dtype=torch.long))
+
+
+def test_a_draw_can_be_made_to_cost_both_sides():
+    torch.manual_seed(5)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=48, head_hidden=32))
+    features = mn.BoardInput("cpu")(random_boards(1, seed=31))
+    # for the side that moved first: a win, two draws and a loss; four draws; two wins and two draws
+    result = torch.tensor([[1.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]])
+    games = two_move_games(result, features)
+    first, second = games.starter, ~games.starter
+
+    # at 0, as ever: the second side's advantage is the first side's with the other sign
+    usual = mn.group_advantages(result).flatten()[games.game]
+    assert torch.equal(mn.side_advantages(games), torch.where(first, usual, -usual))
+    assert torch.equal(mn.side_advantages(games, draw_result=0.0), mn.side_advantages(games))
+
+    # a draw worth -1/3 to both: each side's results against that side's own group mean
+    plain = mn.side_advantages(games, normalize=False, draw_result=-1 / 3)
+    wanted_first = torch.tensor([7 / 6, -1 / 6, -1 / 6, -5 / 6, 0, 0, 0, 0, 2 / 3, 2 / 3, -2 / 3, -2 / 3])
+    wanted_second = torch.tensor([-5 / 6, -1 / 6, -1 / 6, 7 / 6, 0, 0, 0, 0, -1 / 3, -1 / 3, 1 / 3, 1 / 3])
+    assert torch.allclose(plain[first], wanted_first, atol=1e-6) and torch.allclose(plain[second], wanted_second, atol=1e-6)
+    assert float(plain[first][1]) < 0 and float(plain[second][1]) < 0, "the same draw is below its group for both sides"
+    assert float(plain[second][10]) > 0, "and still better than the losses around it"
+    zero_sum = mn.side_advantages(games, normalize=False)
+    assert torch.allclose((plain - zero_sum)[first][[0, 3]], torch.full((2,), 1 / 6), atol=1e-6), "decisive games gain what the draws lose"
+
+    # over the group's spread, it is the 0 / 1 / 3 scoring exactly, counted for each side
+    scaled = mn.side_advantages(games, draw_result=-1 / 3)
+    points_first = torch.where(result > 0, 3.0, torch.where(result == 0, 1.0, 0.0))
+    points_second = torch.where(result < 0, 3.0, torch.where(result == 0, 1.0, 0.0))
+    assert torch.allclose(scaled[first], mn.group_advantages(points_first).flatten(), atol=1e-5)
+    assert torch.allclose(scaled[second], mn.group_advantages(points_second).flatten(), atol=1e-5)
+    assert torch.all(scaled[4:8] == 0) and torch.all(scaled[16:20] == 0), "a group that ended alike still teaches nothing"
+
+    # the loss is the one written down, with the decay of a move's share on top
+    h, _ = model.think(features)
+    log_prob = model.log_prob(h[games.row], games.choice, games.promoted)[0]
+    wanted = float((-(scaled * log_prob).sum() / games.moves).detach())
+    share = 0.9 ** mn.moves_to_end(games).float()
+    assert sorted(set(mn.moves_to_end(games).tolist())) == [0, 1]
+    decayed = float((-(scaled * share * games.moves / share.sum() * log_prob).sum() / games.moves).detach())
+    for chunk in (4096, 1):
+        model.zero_grad()
+        assert abs(mn.learn_from(model, games, chunk=chunk, draw_result=-1 / 3)["loss"] - wanted) < 1e-5
+        model.zero_grad()
+        assert abs(mn.learn_from(model, games, chunk=chunk, draw_result=-1 / 3, credit_decay=0.9)["loss"] - decayed) < 1e-5
+    model.zero_grad()
+    usual_loss = float((-(mn.side_advantages(games) * log_prob).sum() / games.moves).detach())
+    assert abs(mn.learn_from(model, games)["loss"] - usual_loss) < 1e-5 and abs(usual_loss - wanted) > 1e-4
+
+
+def test_steps_drawn_at_random_are_the_steps_graded():
+    torch.manual_seed(6)
+    boards = random_boards(4, seed=37)
+    starts = [ld.fen_of(b) for b in boards]
+    inputs = mn.BoardInput("cpu")
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, hidden=48, think_max=6, head_hidden=32))
+    play = mn.PlayConfig(group=4, max_plies=8, mask=True, think_random=(2, 9))
+    games = mn.play_games(model, inputs, starts, play, torch.Generator().manual_seed(0))
+    steps = games.think_steps
+    assert games.think_given and int(steps.min()) >= 2 and int(steps.max()) <= 9 and len(set(steps.tolist())) > 3
+    assert int(steps.max()) > 6, "the range is the range asked for, past think_max too"
+    assert steps.numel() == games.features.size(0) and bool(games.legal.all())
+    again = mn.play_games(model, inputs, starts, play, torch.Generator().manual_seed(0))
+    assert torch.equal(again.think_steps, steps) and torch.equal(again.choice.to_square, games.choice.to_square)
+    usual = mn.play_games(model, inputs, starts, mn.PlayConfig(group=4, max_plies=8, mask=True), torch.Generator().manual_seed(0))
+    assert not usual.think_given and int(usual.think_steps.max()) <= 6
+
+    # the loss scores every move from the state after the steps its position took in the game
+    games.result = torch.tensor([[1.0, -1.0, 0.0, 1.0]] * 4)    # (games cut short all end alike: give them results to learn from)
+    with torch.no_grad():
+        h, _ = model.think(games.features, steps)
+        settled, _ = model.think(games.features)
+        assert not torch.allclose(h, settled, atol=1e-4)
+        log_prob = model.log_prob(h[games.row], games.choice, games.promoted, 1.0, games.from_allowed[games.row], games.to_allowed, True)[0]
+        halted = model.log_prob(settled[games.row], games.choice, games.promoted, 1.0, games.from_allowed[games.row], games.to_allowed, True)[0]
+        advantage = mn.side_advantages(games)
+        wanted, other = float(-(advantage * log_prob).sum() / games.moves), float(-(advantage * halted).sum() / games.moves)
+    assert abs(wanted - other) > 1e-6
+    for chunk in (4096, 3):
+        model.zero_grad()
+        assert abs(mn.learn_from(model, games, chunk=chunk)["loss"] - wanted) < 1e-5
+    assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in model.cell.parameters())
+
+    # the moves themselves are named from those states: drawn almost without chance, they are the likeliest there
+    sharp = mn.play_games(model, inputs, starts, mn.PlayConfig(group=2, max_plies=6, mask=True, temperature=1e-4, think_random=(3, 3)),
+                          torch.Generator().manual_seed(1))
+    assert sharp.think_steps.tolist() == [3] * sharp.features.size(0)
+    with torch.no_grad():
+        h3, _ = model.think(sharp.features, sharp.think_steps)
+        best = model.from_logits(h3).masked_fill(~sharp.from_allowed, float("-inf")).argmax(-1)
+    assert torch.equal(best[sharp.row], sharp.choice.from_square)
+    for wrong in ((0, 3), (4, 2)):
+        try:
+            mn.play_games(model, inputs, starts, mn.PlayConfig(group=2, max_plies=2, think_random=wrong))
+            raise AssertionError("a range of steps that is none")
+        except ValueError:
+            pass
 
 
 def test_the_mask_and_the_entropy_over_legal_moves():
@@ -578,6 +715,47 @@ def test_a_run_logs_saves_and_carries_on():
                                           "legal_entropy_weight": 0.1, "per_game": True}), log=lines.append)
         rows = [json.loads(line) for line in open(os.path.join(folder, "spread", "history.jsonl"))]
         assert spread["steps"] == 2 and rows[-2]["legal_entropy"] > 0 and rows[-2]["end_illegal_move"] > 0.5
+        # a draw that costs both sides, steps drawn at random, a share that decays: one run with all three
+        deep = {**small, "out_dir": os.path.join(folder, "deep"), "mask_illegal": True, "draw_result": -1 / 3, "credit_decay": 0.9,
+                "think_random_low": 2, "think_random_high": 4}
+        done = tm.train(tm.RunConfig(**deep), log=lines.append)
+        rows = [json.loads(line) for line in open(os.path.join(folder, "deep", "history.jsonl"))]
+        assert done["steps"] == 2 and 2 <= rows[-2]["think_steps"] <= 4 and rows[-2]["moves_legal"] == 1.0
+        kept = json.load(open(os.path.join(folder, "deep", "run_config.json")))["run"]
+        assert abs(kept["draw_result"] + 1 / 3) < 1e-9 and (kept["think_random_low"], kept["think_random_high"]) == (2, 4)
+        assert tm.train(tm.RunConfig(**deep), log=lines.append)["steps"] == 2, "the same settings carry on"
+        for other in ({"draw_result": 0.0}, {"think_random_low": 1}):
+            try:
+                tm.train(tm.RunConfig(**{**deep, **other}), log=lines.append)
+                raise AssertionError("other settings carried on in the same folder")
+            except ValueError as error:
+                assert list(other)[0] in str(error)
+        try:
+            tm.train(tm.RunConfig(**{**small, "out_dir": os.path.join(folder, "half"), "think_random_high": 4}), log=lines.append)
+            raise AssertionError("a range of steps with one end")
+        except ValueError:
+            pass
+        # a run begun where another stands: its player, optimizer and step, under its own settings
+        onward = {**base, "out_dir": os.path.join(folder, "onward"), "start_from": os.path.join(out, "last.pt"), "steps": 8,
+                  "credit_decay": 0.95, "snapshot_every": 0}
+        went = tm.train(tm.RunConfig(**onward, stop_at_step=7), log=lines.append)
+        assert went["steps"] == 7 and went["games"] == 7 * 24 and any("starting from" in line and "step 6" in line for line in lines)
+        rows = [json.loads(line) for line in open(os.path.join(folder, "onward", "history.jsonl"))]
+        assert (rows[0]["kind"], rows[0]["step"]) == ("eval", 6) and rows[1]["step"] == 7
+        assert tm.train(tm.RunConfig(**onward), log=lines.append)["steps"] == 8, "and carries on as its own run"
+        assert json.load(open(os.path.join(out, "run_config.json")))["run"]["credit_decay"] == 1.0, "the run it came from is as it was"
+        same = tm.load_player(os.path.join(out, "last.pt"), "cpu").state_dict()
+        assert all(torch.equal(a[k], same[k]) for k in a)
+        try:
+            tm.train(tm.RunConfig(**{**onward, "out_dir": os.path.join(folder, "late"), "steps": 6}), log=lines.append)
+            raise AssertionError("started from a run already past its last step")
+        except ValueError:
+            pass
+        try:
+            tm.train(tm.RunConfig(**{**onward, "out_dir": os.path.join(folder, "wide"), "hidden": 48}), log=lines.append)
+            raise AssertionError("started from a player of another size")
+        except ValueError:
+            pass
         # the stop switch saves and closes
         stopped = tm.train(tm.RunConfig(**{**base, "out_dir": os.path.join(folder, "stopped")}), log=lines.append, stop=lambda: True)
         assert stopped["stopped"] and stopped["steps"] == 1 and os.path.exists(os.path.join(folder, "stopped", "last.pt"))

@@ -42,6 +42,17 @@ How it learns
     legal moves and gives nothing for weight on the others. The rules then enter the loss, never the answer:
     the player can still name any square, and a foul still loses.
 
+    Two more ways to set it up, both off unless asked for:
+      draw_result (learn_from)      what a drawn game is worth to each side, where a win is 1 and a loss -1.
+                                    0 is the usual; below 0 a draw is worse than the middle for BOTH sides
+                                    (-1/3 is the 0 / 1 / 3 scoring of football), so that the two sides can no
+                                    longer both be content with one.
+      think_random (PlayConfig)     in the games it learns from, the player takes a number of steps drawn at
+                                    random for each position instead of halting when its state settles, and
+                                    is graded on the move it names after exactly that many. The cell cannot
+                                    know which step will be asked for, so every step has to leave a state a
+                                    good move can be named from. Everywhere else it halts as before.
+
 train_minotaur.py runs it.
 """
 from __future__ import annotations
@@ -301,15 +312,28 @@ class Minotaur(nn.Module):
 
     # ----- thinking -----
 
-    def think(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def think(self, x: torch.Tensor, steps: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         x [N, input_dim] -> the refined hidden states [N, hidden] and how many steps each position took.
         Every position takes at least one step and stops once a step moves its state by less than
         think_tolerance; a stopped position keeps its state while the others go on.
+        steps [N] (optional): each position takes exactly that many steps instead (0: the state before any
+        step), whatever its state does and whatever think_max says.
         """
         c = self.config
         position = self.enter(self.norm(x))
         h = torch.tanh(self.start(position))
+        if steps is not None:
+            steps = steps.to(device=x.device, dtype=torch.long)
+            few = x.size(0) <= 512          # (a game's batch: picking out the positions with steps left costs more than it saves)
+            for taken in range(int(steps.max()) if steps.numel() else 0):
+                going = steps > taken
+                if few or bool(going.all()):
+                    h = torch.where(going[:, None], self.cell(position, h), h)
+                else:                       # a batch to learn from: only the positions with steps left are worked on
+                    rows = going.nonzero().squeeze(1)
+                    h = h.index_copy(0, rows, self.cell(position[rows], h[rows]))
+            return h, steps
         steps = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
         going = torch.ones(x.size(0), dtype=torch.bool, device=x.device)
         for _ in range(c.think_max):
@@ -420,6 +444,8 @@ class PlayConfig:
     mask: bool = False               # the player can only name moves the rules allow (it never fouls)
     legal_squares: bool = False      # note every position's legal squares in the record (the mask does anyway):
                                      # what an entropy bonus over the legal moves needs
+    think_random: Optional[Tuple[int, int]] = None    # (fewest, most): every position shown takes a number of steps
+                                     # drawn evenly from fewest..most instead of halting when its state settles
 
 
 @dataclass
@@ -442,6 +468,8 @@ class Games:
     from_allowed: Optional[torch.Tensor] = None   # [U, 64] bool: the squares a piece may leave (when noted)
     to_allowed: Optional[torch.Tensor] = None     # [S, 64] bool: where the piece on the chosen square may go
     masked: bool = False             # the moves were drawn with the mask on
+    think_given: bool = False        # think_steps were set from outside (drawn at random), not by halting: to
+                                     # learn from these games the player takes the same number on each again
 
     @property
     def moves(self) -> int:
@@ -477,6 +505,10 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
     """
     device = inputs.device
     groups, size = len(starts), config.group
+    if config.think_random is not None:
+        fewest, most = config.think_random
+        if not 1 <= fewest <= most:
+            raise ValueError(f"think_random is (fewest, most) with 1 <= fewest <= most, not {config.think_random}")
     boards = [chess.Board(fen, chess960=True) for fen in starts for _ in range(size)]
     n = len(boards)
     result, end, plies = np.zeros(n, dtype=np.float32), np.full(n, CAP, dtype=np.int64), np.full(n, config.max_plies, dtype=np.int64)
@@ -492,7 +524,12 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
             break
         distinct, which = _distinct([boards[g] for g in going])
         x = inputs(distinct)
-        h, steps = model.think(x)
+        if config.think_random is None:
+            h, steps = model.think(x)
+        else:
+            drawn = torch.randint(fewest, most + 1, (x.size(0),), generator=generator,
+                                  device=x.device if generator is None else generator.device)
+            h, steps = model.think(x, drawn)
         at = torch.tensor(which, device=device)
         tables = _legal_tables(distinct, device) if noted else None
         if config.mask:
@@ -540,7 +577,8 @@ def play_games(model: Minotaur, inputs, starts: Sequence[str], config: PlayConfi
                  end=torch.from_numpy(end).to(device).view(groups, size),
                  plies=torch.from_numpy(plies).to(device).view(groups, size),
                  from_allowed=torch.cat(may_leave) if may_leave else None,
-                 to_allowed=torch.cat(may_reach) if may_reach else None, masked=config.mask)
+                 to_allowed=torch.cat(may_reach) if may_reach else None, masked=config.mask,
+                 think_given=config.think_random is not None)
 
 
 def group_advantages(result: torch.Tensor, normalize: bool = True) -> torch.Tensor:
@@ -565,9 +603,28 @@ def moves_to_end(games: Games) -> torch.Tensor:
     return count[games.game] - 1 - index
 
 
+def side_advantages(games: Games, normalize: bool = True, draw_result: float = 0.0) -> torch.Tensor:
+    """
+    [S] each move's advantage: its game's result for the side that made it, against the mean of its group (and
+    over the group's spread: normalize). draw_result: what a draw is worth to each side, a win being 1 and a
+    loss -1. At 0 the two sides' results mirror each other, and the second side's advantage is the first's
+    with the other sign. Otherwise a draw is the same for both, the results no longer mirror, and each side's
+    are set against that side's own group mean and spread: with a draw below 0, a decisive game stands above
+    its group for both sides by more (the winner) or below it by less (the loser) the more of its group drew.
+    """
+    if draw_result == 0.0:
+        advantage = group_advantages(games.result, normalize).flatten()[games.game]
+        return torch.where(games.starter, advantage, -advantage)
+    drawn = games.result == 0
+    worth = torch.full_like(games.result, float(draw_result))
+    first = group_advantages(torch.where(drawn, worth, games.result), normalize).flatten()[games.game]
+    second = group_advantages(torch.where(drawn, worth, -games.result), normalize).flatten()[games.game]
+    return torch.where(games.starter, first, second)
+
+
 def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_weight: float = 0.0,
                temperature: float = 1.0, chunk: int = 4096, legal_entropy_weight: float = 0.0,
-               per_game: bool = False, credit_decay: float = 1.0) -> Dict[str, float]:
+               per_game: bool = False, credit_decay: float = 1.0, draw_result: float = 0.0) -> Dict[str, float]:
     """
     The policy-gradient loss of a batch of games, sent backward (the caller clears the gradients before and
     steps the optimizer after): minus each move's log-probability times its game's group-relative advantage,
@@ -581,11 +638,12 @@ def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_we
     credit_decay ** (moves the game went on for after it), scaled so that the moves' shares average 1: the last
     moves of a game, which settled it, answer for it more than its first (the discount of reinforcement
     learning, on a result that comes only at the end). 1: every move of a game answers for it alike.
+    draw_result: what a drawn game is worth to each side (see side_advantages); 0 is the usual.
     The player thinks again about every position, this time with gradients, `chunk` distinct positions at a
-    time. Returns what there is to log.
+    time: until its state settles, or, for games played at steps set from outside (games.think_given), for
+    the number of steps it took on each in the game. Returns what there is to log.
     """
-    advantage = group_advantages(games.result, normalize).flatten()[games.game]
-    advantage = torch.where(games.starter, advantage, -advantage)
+    advantage = side_advantages(games, normalize, draw_result)
     moves = games.moves
     if credit_decay < 1.0 and moves:
         share = float(credit_decay) ** moves_to_end(games).float()
@@ -611,7 +669,7 @@ def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_we
             continue
         take = order[first:last]
         local = games.row[take] - lo
-        h, _ = model.think(games.features[lo:hi])
+        h, _ = model.think(games.features[lo:hi], games.think_steps[lo:hi] if games.think_given else None)
         choice = Choice(games.choice.from_square[take], games.choice.to_square[take], games.choice.promotion[take])
         log_prob, entropy, legal = model.log_prob(
             h[local], choice, games.promoted[take], temperature,

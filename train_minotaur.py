@@ -7,7 +7,10 @@ Trains Minotaur (minotaur.py), the player, by self-play.
 
 By default the player may name any two squares and a move against the rules loses the game. --mask-illegal
 lets it name legal moves only. --legal-entropy-weight W (with --entropy-weight lowered or 0) keeps the answer
-unmasked but spreads the player's choice among the legal moves only.
+unmasked but spreads the player's choice among the legal moves only. --draw-result C makes a drawn game worth
+C to both sides (a win is 1, a loss -1; -0.3333 is the 0 / 1 / 3 scoring). --think-random LO HI has the
+player take a number of steps drawn from LO..HI on every position of the games it learns from, and grades it
+on the move it names after that many; in its evaluations it halts when its state settles, as ever.
 
 --input board gives the player the board itself, written out (the baseline); --input z gives it a frozen
 Labyrinth encoder's z (--encoder: a training checkpoint or snapshot; its target encoder unless
@@ -30,6 +33,8 @@ What it logs (and keeps in <out>/history.jsonl):
   makes any legal move at random (two a position, one moving first and one second).
 
 Press q in the window to stop: the run saves and closes, and the same command carries on from <out>/last.pt.
+--start-from CHECKPOINT begins a new run where another run stands (its player, its optimizer, its step count)
+under this run's own settings: a run carried on with something changed, kept apart from the run it came from.
 """
 from __future__ import annotations
 
@@ -68,6 +73,11 @@ class RunConfig:
     per_game: bool = False           # every game weighs the same in the loss, instead of every move
     credit_decay: float = 1.0        # below 1: a move answers for its game's result less the further it was from the
                                      # game's end (this to the power of the moves that followed it)
+    draw_result: float = 0.0         # what a drawn game is worth to each side (a win 1, a loss -1). Below 0 a draw is
+                                     # worse than the middle for both sides: -1/3 is the 0 / 1 / 3 scoring
+    think_random_low: int = 0        # both above 0: in the games it learns from, the player takes a number of steps
+    think_random_high: int = 0       # drawn evenly from low..high on every position, instead of halting when its
+                                     # state settles, and is graded on the move named after that many
     entropy_weight: float = 0.1      # the bonus on the entropy of the player's choices. On the board, 128 x 16 games
                                      # a step: 0.05 and under, the player settles on one move for every position
                                      # within 100 steps and stops learning; 0.1 reaches 93% legal moves in 600 steps
@@ -89,6 +99,8 @@ class RunConfig:
     workers: int = 0                 # for "z": processes that build the graphs
     device: Optional[str] = None
     stop_at_step: Optional[int] = None   # save and close at this step; the same command with a later one carries on
+    start_from: Optional[str] = None     # another run's checkpoint (its last.pt) or snapshot: this run begins as that
+                                     # one stands, at its step, under its own settings (the player must be the same size)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -183,6 +195,20 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             generator.set_state(ckpt["generator"])
             step, games_played, moves_made = ckpt["step"], ckpt["games"], ckpt["moves"]
             log(f"carrying on from step {step} ({games_played:,} games played)")
+        elif run.start_from:
+            ckpt = torch.load(run.start_from, map_location="cpu", weights_only=False)
+            if ckpt["config"] != config.to_dict():
+                raise ValueError(f"{run.start_from} holds a player of another make: {ckpt['config']} against {config.to_dict()}")
+            model.load_state_dict(ckpt["model"])
+            if "optimizer" in ckpt:                                # (a snapshot holds the player alone)
+                opt.load_state_dict(ckpt["optimizer"])
+                for group in opt.param_groups:
+                    group["lr"], group["weight_decay"] = run.lr, run.weight_decay
+                generator.set_state(ckpt["generator"])
+            step, games_played, moves_made = ckpt["step"], ckpt["games"], ckpt["moves"]
+            log(f"starting from {run.start_from}: step {step} ({games_played:,} games played), under this run's settings")
+            if step >= run.steps:
+                raise ValueError(f"{run.start_from} is already at step {step}: --steps must be later")
         with open(os.path.join(run.out_dir, "run_config.json"), "w") as f:
             json.dump({"run": run.to_dict(), "config": config.to_dict()}, f, indent=2)
 
@@ -191,8 +217,11 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         eval_rng = random.Random(run.seed + 1)
         eval_boards = [chess.Board(fen, chess960=True) for fen in draw_starts(held_out, eval_rng, run.eval_positions)]
         eval_starts = draw_starts(held_out, eval_rng, (run.eval_games + 1) // 2)
+        if (run.think_random_low > 0) != (run.think_random_high > 0):
+            raise ValueError("--think-random takes two numbers above 0: the fewest and the most steps")
+        depths = (run.think_random_low, run.think_random_high) if run.think_random_high > 0 else None
         play = mn.PlayConfig(run.group, run.max_plies, run.temperature, mask=run.mask_illegal,
-                             legal_squares=run.legal_entropy_weight > 0)
+                             legal_squares=run.legal_entropy_weight > 0, think_random=depths)
         parameters = sum(p.numel() for p in model.parameters())
         log(f"Minotaur on {inputs.name} ({inputs.dim} values a position), {parameters:,} weights, {device}: "
             f"{run.steps:,} steps of {run.positions} positions x {run.group} games "
@@ -217,8 +246,10 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             return metrics
 
         final: Dict[str, float] = {}
-        if step == 0:
+        if step == 0 or not os.path.exists(last_path):
             final = run_eval()
+            if step > 0:
+                save(last_path)                                    # (a run begun from another's checkpoint is its own from here)
         window: List[Dict[str, float]] = []
         window_start = time.time()
         stopped = False
@@ -229,7 +260,7 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             opt.zero_grad(set_to_none=True)
             learned = mn.learn_from(model, games, run.normalize_advantages, run.entropy_weight, run.temperature,
                                     legal_entropy_weight=run.legal_entropy_weight, per_game=run.per_game,
-                                    credit_decay=run.credit_decay)
+                                    credit_decay=run.credit_decay, draw_result=run.draw_result)
             if learned["moves_with_signal"] > 0:
                 if run.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), run.grad_clip)
@@ -273,6 +304,8 @@ def main() -> None:
     parser.add_argument("--encoder-which", default="target", choices=("target", "online"))
     parser.add_argument("--steps", type=int, default=RunConfig.steps)
     parser.add_argument("--stop-at", type=int, default=None, dest="stop_at_step")
+    parser.add_argument("--start-from", default=None,
+                        help="another run's last.pt or snapshot: begin as that run stands, at its step, under this run's settings")
     parser.add_argument("--positions", type=int, default=RunConfig.positions)
     parser.add_argument("--group", type=int, default=RunConfig.group)
     parser.add_argument("--max-plies", type=int, default=RunConfig.max_plies)
@@ -283,6 +316,12 @@ def main() -> None:
     parser.add_argument("--credit-decay", type=float, default=RunConfig.credit_decay,
                         help="below 1: a move answers for its game's result less the further it was from the game's end "
                              "(this to the power of the moves that followed it), e.g. 0.97")
+    parser.add_argument("--draw-result", type=float, default=RunConfig.draw_result,
+                        help="what a drawn game is worth to each side, a win being 1 and a loss -1 (0); "
+                             "-0.3333 is the 0 / 1 / 3 scoring")
+    parser.add_argument("--think-random", type=int, nargs=2, default=None, metavar=("LO", "HI"),
+                        help="in the games it learns from, the player takes a number of steps drawn from LO..HI on "
+                             "every position instead of halting when its state settles, e.g. 1 16")
     parser.add_argument("--legal-entropy-weight", type=float, default=RunConfig.legal_entropy_weight,
                         help="a bonus on the entropy over the legal moves alone (no mask: a foul still loses)")
     parser.add_argument("--mask-illegal", action="store_true", help="the player can only name legal moves")
@@ -304,7 +343,11 @@ def main() -> None:
     parser.add_argument("--snapshot-every", type=int, default=RunConfig.snapshot_every)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--device", default=None)
-    run = RunConfig(**vars(parser.parse_args()))
+    options = vars(parser.parse_args())
+    depths = options.pop("think_random")
+    if depths is not None:
+        options["think_random_low"], options["think_random_high"] = depths
+    run = RunConfig(**options)
     from train_labyrinth_jepa import stop_switch
     result = train(run, stop=stop_switch(run.out_dir))
     print(json.dumps(result, indent=2))
