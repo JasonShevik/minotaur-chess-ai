@@ -12,6 +12,17 @@ C to both sides (a win is 1, a loss -1; -0.3333 is the 0 / 1 / 3 scoring). --thi
 player take a number of steps drawn from LO..HI on every position of the games it learns from, and grades it
 on the move it names after that many; in its evaluations it halts when its state settles, as ever.
 
+--critic trains a second network beside the player, used in training only: it reads the same vector and says how
+the player's own games from such a position have ended for the side to move (lost, drawn or won, and how many
+moves off). A move is then judged by what it did to the critic's value of the position, not by its game's
+result against its group (minotaur.py: critic_advantages). --discount D: a result one move further off is worth
+D times as much (0.99). --lambda L: how much the moves that followed a move still count in its advantage, each
+L x D times the one before (0.9); at 1 the critic is a baseline only, and a move answers for its game's own
+discounted result. --credit-decay has no place beside it: D x L is what falls off from a game's end now.
+--passes N learns from each batch of games N times (the first as ever; from the second on a move counts by how
+much likelier the player has made it since it played it, and no further once that is more than --clip, 0.2,
+away from where it was). It works with or without the critic.
+
 --input board gives the player the board itself, written out (the baseline); --input z gives it a frozen
 Labyrinth encoder's z (--encoder: a training checkpoint or snapshot; its target encoder unless
 --encoder-which online). Everything else is the same for both, so two runs of the same number of steps played
@@ -78,6 +89,21 @@ class RunConfig:
     think_random_low: int = 0        # both above 0: in the games it learns from, the player takes a number of steps
     think_random_high: int = 0       # drawn evenly from low..high on every position, instead of halting when its
                                      # state settles, and is graded on the move named after that many
+    critic: bool = False             # a second network judges every position by how the player's games from such
+                                     # positions ended, and a move by what it did to that judgement (training only)
+    discount: float = 0.99           # with the critic: a result one move further off is worth this times as much
+    gae_lambda: float = 0.9          # with the critic: in a move's advantage, each move that followed counts this x
+                                     # discount times the one before. 1: the critic is a baseline only
+    advantage_scale: float = 1.3     # with the critic: its advantages are brought to the scale on which the moves'
+                                     # shares average 1 (as credit_decay does) and multiplied by this. 1.3 is what
+                                     # dividing by a group's spread makes of the group rule's on average, so the
+                                     # entropy weight means what it means there
+    critic_hidden: int = 1024
+    critic_lr: float = 3e-4
+    critic_passes: int = 2           # times the critic goes over a batch's moves (about 4,096 moves an update)
+    passes: int = 1                  # times the player learns from each batch of games
+    clip: float = 0.2                # from the second pass on: how far a move's probability may have moved from
+                                     # what it was played with (as a ratio's distance from 1) and still count further
     entropy_weight: float = 0.1      # the bonus on the entropy of the player's choices. On the board, 128 x 16 games
                                      # a step: 0.05 and under, the player settles on one move for every position
                                      # within 100 steps and stops learning; 0.1 reaches 93% legal moves in 600 steps
@@ -139,19 +165,35 @@ def load_player(path: str, device) -> mn.Minotaur:
     return model.to(device)
 
 
+def load_critic(path: str, device) -> Optional[mn.Critic]:
+    """The critic of a checkpoint or snapshot (None: the run had none)."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if "critic" not in ckpt:
+        return None
+    critic = mn.Critic(ckpt["config"]["input_dim"], ckpt["critic"]["head.weight"].size(1))
+    critic.load_state_dict(ckpt["critic"])
+    return critic.to(device)
+
+
 def _percent(x: float) -> str:
     return f"{100 * x:.1f}%"
 
 
 def train_line(m: Dict[str, float]) -> str:
     draws = sum(m["end_" + name] for name in ("stalemate", "bare_material", "fifty_move_rule"))
+    more = ""
+    if "critic_explains" in m:
+        more += (f"  critic: accounts for {100 * m['critic_explains']:.0f}% of the results, names win / draw / loss "
+                 f"{_percent(m['critic_right'])}, loss {m['critic_loss']:.2f}")
+    if "moved" in m:
+        more += f"  later passes: moved {m['moved']:.4f}, {_percent(m['clipped'])} past the clip"
     return (f"moves legal {_percent(m['moves_legal'])} (first moves {_percent(m['first_move_legal'])})  "
             f"{m['plies_per_game']:.2f} plies a game  ends: illegal move {_percent(m['end_illegal_move'])}, "
             f"checkmate {100 * m['end_checkmate']:.2f}%, repetition {_percent(m['end_repetition'])}, other draws "
             f"{_percent(draws)}, still going {_percent(m['end_still_going'])}  "
             f"groups that teach {_percent(m['groups_with_signal'])}  entropy {m['entropy']:.2f}  thinks "
             f"{m['think_steps']:.1f} steps ({_percent(m.get('think_at_cap', 0.0))} at the limit)  "
-            f"{m['games_per_second']:.0f} games/s")
+            f"{m['games_per_second']:.0f} games/s" + more)
 
 
 def eval_line(m: Dict[str, float]) -> str:
@@ -175,6 +217,13 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
     os.makedirs(run.out_dir, exist_ok=True)
     last_path = os.path.join(run.out_dir, "last.pt")
     history_path = os.path.join(run.out_dir, "history.jsonl")
+    if run.critic and (run.credit_decay != 1.0 or run.draw_result != 0.0 or run.per_game):
+        raise ValueError("with --critic, leave out --credit-decay (--discount times --lambda is what falls off from a game's "
+                         "end), --draw-result (a draw is worth 0 to the critic) and --per-game")
+    if not 0.0 < run.discount <= 1.0 or not 0.0 <= run.gae_lambda <= 1.0:
+        raise ValueError("--discount is above 0 and at most 1, --lambda from 0 to 1")
+    if run.passes < 1 or (run.passes > 1 and run.clip <= 0):
+        raise ValueError("--passes is 1 or more, and --clip above 0")
     torch.manual_seed(run.seed)
     inputs = make_inputs(run, device)
     try:
@@ -182,6 +231,10 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         model = mn.Minotaur(config).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=run.lr, weight_decay=run.weight_decay)
         generator = torch.Generator(device=device).manual_seed(run.seed)
+        critic = critic_opt = None
+        if run.critic:
+            critic = mn.Critic(inputs.dim, run.critic_hidden).to(device)
+            critic_opt = torch.optim.AdamW(critic.parameters(), lr=run.critic_lr, weight_decay=0.0)
         step, games_played, moves_made = 0, 0, 0
         if os.path.exists(last_path):
             ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
@@ -193,6 +246,9 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["optimizer"])
             generator.set_state(ckpt["generator"])
+            if critic is not None:
+                critic.load_state_dict(ckpt["critic"])
+                critic_opt.load_state_dict(ckpt["critic_optimizer"])
             step, games_played, moves_made = ckpt["step"], ckpt["games"], ckpt["moves"]
             log(f"carrying on from step {step} ({games_played:,} games played)")
         elif run.start_from:
@@ -205,8 +261,18 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
                 for group in opt.param_groups:
                     group["lr"], group["weight_decay"] = run.lr, run.weight_decay
                 generator.set_state(ckpt["generator"])
+            its_critic = ""
+            if critic is not None:
+                fits = "critic" in ckpt and ckpt["critic"]["head.weight"].size(1) == run.critic_hidden
+                if fits:
+                    critic.load_state_dict(ckpt["critic"])
+                    if "critic_optimizer" in ckpt:
+                        critic_opt.load_state_dict(ckpt["critic_optimizer"])
+                        for group in critic_opt.param_groups:
+                            group["lr"] = run.critic_lr
+                its_critic = ", with its critic" if fits else ", with a critic that has yet to learn"
             step, games_played, moves_made = ckpt["step"], ckpt["games"], ckpt["moves"]
-            log(f"starting from {run.start_from}: step {step} ({games_played:,} games played), under this run's settings")
+            log(f"starting from {run.start_from}: step {step} ({games_played:,} games played), under this run's settings{its_critic}")
             if step >= run.steps:
                 raise ValueError(f"{run.start_from} is already at step {step}: --steps must be later")
         with open(os.path.join(run.out_dir, "run_config.json"), "w") as f:
@@ -226,6 +292,11 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         log(f"Minotaur on {inputs.name} ({inputs.dim} values a position), {parameters:,} weights, {device}: "
             f"{run.steps:,} steps of {run.positions} positions x {run.group} games "
             f"({len(positions):,} positions to start from)")
+        if critic is not None:
+            log(f"a critic of {sum(p.numel() for p in critic.parameters()):,} weights judges the moves: discount {run.discount:g}, "
+                f"lambda {run.gae_lambda:g}" + (" (a baseline only)" if run.gae_lambda == 1.0 else ""))
+        if run.passes > 1:
+            log(f"each batch of games is learned from {run.passes} times (clip {run.clip:g})")
 
         def record(entry: Dict[str, Any]) -> None:
             with open(history_path, "a") as f:
@@ -234,8 +305,12 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         def save(path: str, whole: bool = True) -> None:
             state = {"model": model.state_dict(), "config": config.to_dict(), "run": run.to_dict(), "step": step,
                      "games": games_played, "moves": moves_made}
+            if critic is not None:
+                state["critic"] = critic.state_dict()
             if whole:
                 state.update(optimizer=opt.state_dict(), generator=generator.get_state())
+                if critic is not None:
+                    state["critic_optimizer"] = critic_opt.state_dict()
             torch.save(state, path + ".tmp")
             os.replace(path + ".tmp", path)
 
@@ -257,14 +332,36 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         while step < end_step:
             starts = draw_starts(positions, random.Random(run.seed * 1_000_003 + step), run.positions)
             games = mn.play_games(model, inputs, starts, play, generator)
-            opt.zero_grad(set_to_none=True)
-            learned = mn.learn_from(model, games, run.normalize_advantages, run.entropy_weight, run.temperature,
-                                    legal_entropy_weight=run.legal_entropy_weight, per_game=run.per_game,
-                                    credit_decay=run.credit_decay, draw_result=run.draw_result)
-            if learned["moves_with_signal"] > 0:
-                if run.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), run.grad_clip)
-                opt.step()
+            judged: Dict[str, float] = {}
+            if critic is None:
+                advantage = mn.game_advantages(games, run.normalize_advantages, run.credit_decay, run.draw_result)
+            else:
+                advantage, judged = mn.judged(critic, games, run.discount, run.gae_lambda)
+                advantage = advantage * (run.advantage_scale * mn.credit_scale(games, run.discount * run.gae_lambda))
+            signal = float((advantage != 0).float().mean()) if games.moves else 0.0
+            weight = mn.move_weights(games, run.per_game)
+            learned: Dict[str, float] = {}
+            played_with = None
+            for again in range(run.passes):
+                opt.zero_grad(set_to_none=True)
+                stats, log_prob = mn.policy_pass(model, games, advantage, weight, run.entropy_weight, run.temperature,
+                                                 legal_entropy_weight=run.legal_entropy_weight, old_log_prob=played_with, clip=run.clip)
+                if signal > 0:                                    # (games that all ended alike move nothing, the entropy bonus included)
+                    if run.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), run.grad_clip)
+                    opt.step()
+                if again == 0:
+                    learned = {"loss": stats.pop("loss"), "entropy": stats.pop("entropy"), "moves_with_signal": signal, **stats}
+                    played_with = log_prob
+                    if run.passes > 1:
+                        learned.update(moved=0.0, clipped=0.0)
+                else:
+                    learned.update(moved=stats["moved"], clipped=stats["clipped"])
+                if signal == 0:
+                    break
+            if critic is not None:
+                learned.update(judged)
+                learned.update(mn.fit_critic(critic, critic_opt, games, run.critic_passes, generator=generator, grad_clip=run.grad_clip))
             step += 1
             games_played += games.result.numel()
             moves_made += games.moves
@@ -322,6 +419,22 @@ def main() -> None:
     parser.add_argument("--think-random", type=int, nargs=2, default=None, metavar=("LO", "HI"),
                         help="in the games it learns from, the player takes a number of steps drawn from LO..HI on "
                              "every position instead of halting when its state settles, e.g. 1 16")
+    parser.add_argument("--critic", action="store_true",
+                        help="a second network, used in training only, judges every position by how the player's own games "
+                             "from such positions ended; a move is judged by what it did to that")
+    parser.add_argument("--discount", type=float, default=RunConfig.discount,
+                        help="with --critic: a result one move further off is worth this times as much (0.99)")
+    parser.add_argument("--lambda", type=float, default=RunConfig.gae_lambda, dest="gae_lambda",
+                        help="with --critic: each move that followed a move counts this x the discount times the one before "
+                             "in its advantage (0.9); 1: the critic is a baseline only")
+    parser.add_argument("--advantage-scale", type=float, default=RunConfig.advantage_scale)
+    parser.add_argument("--critic-hidden", type=int, default=RunConfig.critic_hidden)
+    parser.add_argument("--critic-lr", type=float, default=RunConfig.critic_lr)
+    parser.add_argument("--critic-passes", type=int, default=RunConfig.critic_passes)
+    parser.add_argument("--passes", type=int, default=RunConfig.passes, help="times the player learns from each batch of games (1)")
+    parser.add_argument("--clip", type=float, default=RunConfig.clip,
+                        help="from the second pass on: a move counts no further once its probability is more than this "
+                             "(as a ratio's distance from 1) from what it was played with (0.2)")
     parser.add_argument("--legal-entropy-weight", type=float, default=RunConfig.legal_entropy_weight,
                         help="a bonus on the entropy over the legal moves alone (no mask: a foul still loses)")
     parser.add_argument("--mask-illegal", action="store_true", help="the player can only name legal moves")

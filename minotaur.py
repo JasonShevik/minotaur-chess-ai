@@ -53,6 +53,20 @@ How it learns
                                     know which step will be asked for, so every step has to leave a state a
                                     good move can be named from. Everywhere else it halts as before.
 
+    A third way, with a critic (Critic, critic_advantages, policy_pass; train_minotaur.py --critic)
+    A second network, used in training only, reads the same vector and says how the player's own games from
+    such a position have ended for the side to move: lost, drawn or won, and how many moves off. It is taught
+    by nothing but those games' results. From it comes a value for every position (what was won less what was
+    lost, a result further off counting for less: the discount), and a move is then judged by what it did to
+    that value, not by its game's result against its group: the value of the position it left the other side
+    in, set against the value of the position it was made in, with the moves that followed counting for less
+    and less (the trace; at 1 the critic is a baseline only and a move still answers for the game's own
+    result). The player itself is unchanged: it reads the position and names a move.
+    The same games can also be learned from more than once (passes): after the first update, a move counts
+    by how much likelier the player now makes it than when it played it, and no further once that has
+    changed by more than a set share (the clip), so that no update strays far from the player the games
+    were played by.
+
 train_minotaur.py runs it.
 """
 from __future__ import annotations
@@ -622,6 +636,93 @@ def side_advantages(games: Games, normalize: bool = True, draw_result: float = 0
     return torch.where(games.starter, first, second)
 
 
+def game_advantages(games: Games, normalize: bool = True, credit_decay: float = 1.0, draw_result: float = 0.0) -> torch.Tensor:
+    """
+    [S] each move's advantage by its game's result alone: the result for the side that made it against the mean
+    of its group (side_advantages), times the move's share of it. credit_decay below 1: a move's share falls off
+    with its distance from the game's end, credit_decay ** (moves the game went on for after it), scaled so that
+    the moves' shares average 1.
+    """
+    advantage = side_advantages(games, normalize, draw_result)
+    if credit_decay < 1.0 and games.moves:
+        share = float(credit_decay) ** moves_to_end(games).float()
+        advantage = advantage * share * (games.moves / share.sum())
+    return advantage
+
+
+def move_weights(games: Games, per_game: bool = False) -> torch.Tensor:
+    """[S] what each move counts for in the loss: all alike, or (per_game) every GAME alike, a move one over its game's length."""
+    if per_game:
+        return 1.0 / (games.plies.flatten()[games.game].float() * games.result.numel())
+    return torch.full((games.moves,), 1.0 / max(games.moves, 1), device=games.row.device)
+
+
+def policy_pass(model: Minotaur, games: Games, advantage: torch.Tensor, weight: torch.Tensor, entropy_weight: float = 0.0,
+                temperature: float = 1.0, chunk: int = 4096, legal_entropy_weight: float = 0.0,
+                old_log_prob: Optional[torch.Tensor] = None, clip: float = 0.2) -> Tuple[Dict[str, float], torch.Tensor]:
+    """
+    One pass over a batch of games, sent backward (the caller clears the gradients before and steps the
+    optimizer after): minus each move's weight times its advantage times its log-probability, summed; minus
+    entropy_weight times the weighted entropy of the choices, and minus legal_entropy_weight times their
+    entropy over the legal squares alone (the games must have noted them).
+    old_log_prob [S] (a pass after the first; the log-probabilities the first pass returned, which are those the
+    moves were played with): a move then counts by the RATIO of its probability now to its probability then,
+    times its advantage, and no further once the ratio is more than `clip` away from 1 in the direction its
+    advantage pushes (the smaller of ratio x advantage and clipped ratio x advantage). At a ratio of 1 the
+    gradient is the first pass's.
+    The player thinks again about every position, with gradients, `chunk` distinct positions at a time: until
+    its state settles, or, for games played at steps set from outside (games.think_given), for the number of
+    steps it took on each in the game.
+    -> what there is to log (with old_log_prob also "moved": how far the log-probabilities of the moves made
+    have fallen on average, about the distance between the player then and now; and "clipped": the share of
+    moves whose ratio is past the clip), and each move's log-probability now [S].
+    """
+    noted = games.from_allowed is not None
+    stats = {"loss": 0.0, "entropy": 0.0}
+    if noted:
+        stats["legal_entropy"] = 0.0
+    if old_log_prob is not None:
+        stats.update(moved=0.0, clipped=0.0)
+    if legal_entropy_weight > 0 and not noted:
+        raise ValueError("an entropy bonus over the legal moves needs games that noted them (PlayConfig.legal_squares)")
+    kept = torch.zeros(games.moves, device=games.row.device)
+    if games.moves == 0:
+        return stats, kept
+    order = torch.argsort(games.row, stable=True)
+    row_sorted = games.row[order]
+    for lo in range(0, games.features.size(0), chunk):
+        hi = min(lo + chunk, games.features.size(0))
+        first, last = torch.searchsorted(row_sorted, torch.tensor([lo, hi], device=row_sorted.device)).tolist()
+        if first == last:
+            continue
+        take = order[first:last]
+        local = games.row[take] - lo
+        h, _ = model.think(games.features[lo:hi], games.think_steps[lo:hi] if games.think_given else None)
+        choice = Choice(games.choice.from_square[take], games.choice.to_square[take], games.choice.promotion[take])
+        log_prob, entropy, legal = model.log_prob(
+            h[local], choice, games.promoted[take], temperature,
+            games.from_allowed[lo:hi][local] if noted else None, games.to_allowed[take] if noted else None, games.masked)
+        w = weight[take]
+        if old_log_prob is None:
+            gain = advantage[take] * log_prob
+        else:
+            ratio = (log_prob - old_log_prob[take]).exp()
+            gain = torch.minimum(ratio * advantage[take], ratio.clamp(1.0 - clip, 1.0 + clip) * advantage[take])
+            stats["moved"] += float((w * (old_log_prob[take] - log_prob.detach())).sum())
+            stats["clipped"] += float((w * ((ratio.detach() - 1.0).abs() > clip).float()).sum())
+        loss = -(w * gain).sum()
+        total = loss - entropy_weight * (w * entropy).sum()
+        if legal_entropy_weight > 0:
+            total = total - legal_entropy_weight * (w * legal).sum()
+        total.backward()
+        kept[take] = log_prob.detach()
+        stats["loss"] += float(loss.detach())
+        stats["entropy"] += float((w * entropy).sum().detach())
+        if noted:
+            stats["legal_entropy"] += float((w * legal).sum().detach())
+    return stats, kept
+
+
 def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_weight: float = 0.0,
                temperature: float = 1.0, chunk: int = 4096, legal_entropy_weight: float = 0.0,
                per_game: bool = False, credit_decay: float = 1.0, draw_result: float = 0.0) -> Dict[str, float]:
@@ -642,49 +743,182 @@ def learn_from(model: Minotaur, games: Games, normalize: bool = True, entropy_we
     The player thinks again about every position, this time with gradients, `chunk` distinct positions at a
     time: until its state settles, or, for games played at steps set from outside (games.think_given), for
     the number of steps it took on each in the game. Returns what there is to log.
+    (game_advantages, move_weights and policy_pass are its three parts, for a caller that wants another
+    advantage or more than one pass.)
     """
-    advantage = side_advantages(games, normalize, draw_result)
+    advantage = game_advantages(games, normalize, credit_decay, draw_result)
     moves = games.moves
-    if credit_decay < 1.0 and moves:
-        share = float(credit_decay) ** moves_to_end(games).float()
-        advantage = advantage * share * (moves / share.sum())
-    stats = {"loss": 0.0, "entropy": 0.0, "moves_with_signal": float((advantage != 0).float().mean()) if moves else 0.0}
-    noted = games.from_allowed is not None
-    if noted:
-        stats["legal_entropy"] = 0.0
-    if legal_entropy_weight > 0 and not noted:
-        raise ValueError("an entropy bonus over the legal moves needs games that noted them (PlayConfig.legal_squares)")
-    if moves == 0:
-        return stats
-    if per_game:
-        weight = 1.0 / (games.plies.flatten()[games.game].float() * games.result.numel())
-    else:
-        weight = torch.full((moves,), 1.0 / moves, device=games.row.device)
-    order = torch.argsort(games.row, stable=True)
-    row_sorted = games.row[order]
-    for lo in range(0, games.features.size(0), chunk):
-        hi = min(lo + chunk, games.features.size(0))
-        first, last = torch.searchsorted(row_sorted, torch.tensor([lo, hi], device=row_sorted.device)).tolist()
-        if first == last:
-            continue
-        take = order[first:last]
-        local = games.row[take] - lo
-        h, _ = model.think(games.features[lo:hi], games.think_steps[lo:hi] if games.think_given else None)
-        choice = Choice(games.choice.from_square[take], games.choice.to_square[take], games.choice.promotion[take])
-        log_prob, entropy, legal = model.log_prob(
-            h[local], choice, games.promoted[take], temperature,
-            games.from_allowed[lo:hi][local] if noted else None, games.to_allowed[take] if noted else None, games.masked)
-        w = weight[take]
-        loss = -(w * advantage[take] * log_prob).sum()
-        total = loss - entropy_weight * (w * entropy).sum()
-        if legal_entropy_weight > 0:
-            total = total - legal_entropy_weight * (w * legal).sum()
-        total.backward()
-        stats["loss"] += float(loss.detach())
-        stats["entropy"] += float((w * entropy).sum().detach())
-        if noted:
-            stats["legal_entropy"] += float((w * legal).sum().detach())
-    return stats
+    signal = {"moves_with_signal": float((advantage != 0).float().mean()) if moves else 0.0}
+    stats, _ = policy_pass(model, games, advantage, move_weights(games, per_game), entropy_weight, temperature, chunk, legal_entropy_weight)
+    return {"loss": stats.pop("loss"), "entropy": stats.pop("entropy"), **signal, **stats}
+
+
+# ##### ##### ##### ##### #####
+#       The critic: what the player's own games say about a position (used in training only)
+
+# How far off a game's end is from a position: the moves still to be made in it, the one made there counted
+# (1 for a game's last move). Told apart move by move up to 32, in twos to 64, in fours to 128, in eights to
+# 256; everything beyond is one class.
+DISTANCE_EDGES = tuple(range(1, 33)) + tuple(range(34, 65, 2)) + tuple(range(68, 129, 4)) + tuple(range(136, 257, 8))
+DISTANCES = len(DISTANCE_EDGES) + 1
+LOSS, DRAW, WIN = range(3)          # how a game ended for the side to move in a position
+
+
+class Critic(nn.Module):
+    """
+    Reads the vector the player reads and answers, for the side to move: how do the player's games from here
+    end, and how soon? One distribution over 3 x DISTANCES classes: lost, drawn or won, each by how many moves
+    off the game's end is. (Summed over the distances it is the chance of a loss, a draw and a win; weighted
+    by a discount it is a value: critic_value.) Its own network, sharing nothing with the player.
+    """
+
+    def __init__(self, input_dim: int, hidden: int = 1024):
+        super().__init__()
+        self.input_dim, self.hidden = input_dim, hidden
+        self.norm = nn.LayerNorm(input_dim)
+        self.body = nn.Sequential(nn.Linear(input_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU())
+        self.head = nn.Linear(hidden, 3 * DISTANCES)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x [N, input_dim] -> logits [N, 3, DISTANCES], one distribution over all of a row's entries."""
+        return self.head(self.body(self.norm(x))).view(-1, 3, DISTANCES)
+
+
+def distance_discounts(discount: float, device=None) -> torch.Tensor:
+    """
+    [DISTANCES] what a result is worth that many moves before it comes: discount ** (moves - 1), so that the
+    result of a game's last move counts in full. A class that covers several distances takes their mean; the
+    last class, which has no far end, counts as its nearest.
+    """
+    lows = (1,) + tuple(edge + 1 for edge in DISTANCE_EDGES)
+    highs = DISTANCE_EDGES + (lows[-1],)
+    return torch.tensor([sum(discount ** (d - 1) for d in range(lo, hi + 1)) / (hi - lo + 1) for lo, hi in zip(lows, highs)],
+                        dtype=torch.float32, device=device)
+
+
+def critic_value(logits: torch.Tensor, discount: float) -> torch.Tensor:
+    """
+    logits [N, 3, DISTANCES] -> [N] the position's value for the side to move: the chance of each win less the
+    chance of each loss, each discounted by how far off it is (a draw is worth 0). At a discount of 1: the
+    chance of winning less the chance of losing.
+    """
+    p = F.softmax(logits.flatten(1), dim=-1).view_as(logits)
+    return ((p[:, WIN] - p[:, LOSS]) * distance_discounts(discount, logits.device)).sum(-1)
+
+
+def critic_labels(games: Games) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    What the critic is taught, a row a move: [S] how the move's game ended for the side that made it (LOSS,
+    DRAW or WIN) and [S] the distance class of the game's end from the position the move was made in.
+    """
+    result = games.result.flatten()[games.game]
+    mine = torch.where(games.starter, result, -result)
+    distance = moves_to_end(games) + 1
+    return (mine.sign() + 1).long(), torch.bucketize(distance, torch.tensor(DISTANCE_EDGES, device=distance.device))
+
+
+def critic_advantages(games: Games, value: torch.Tensor, discount: float, trace: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    value [S]: the critic's value of the position each move was made in, for the side that made it.
+    -> [S] each move's advantage, and [S] the discounted result its game came to for that side (what the value
+    estimates: the result times discount ** the moves that followed).
+    A move's STEP is what it left behind less what it started from: for a game's last move the game's result
+    less the position's value; for any other, the next position, which is the other side's to move, so minus
+    its value, discounted, less the position's value. A move's advantage is its own step, minus discount x
+    trace times the next move's advantage (the other side's, hence the sign): the steps that followed count,
+    with alternating signs, for less and less. (Generalised advantage estimation, for two sides that take
+    turns and a result that comes only at the end.)
+      trace 1: the steps add up to the discounted result less the position's value: the critic is a baseline
+               only, and no error of its can change what the player is rewarded for.
+      trace 0: the move's own step alone: it answers to the critic for what it did at once.
+    With a critic that knows nothing (value 0 everywhere) the advantage is the result times (discount x trace)
+    ** the moves that followed: the rule of credit_decay, with no group to stand against.
+    """
+    count = games.result.numel()
+    left = moves_to_end(games)
+    length = torch.bincount(games.game, minlength=count)
+    at = length[games.game] - 1 - left                           # the move's place in its game
+    most = int(length.max()) if games.moves else 0
+    result = games.result.flatten()[games.game]
+    mine = torch.where(games.starter, result, -result)
+    table = value.new_zeros(count, most + 1)
+    table[games.game, at] = value
+    after = torch.where(left == 0, mine, -discount * table[games.game, at + 1])
+    step = value.new_zeros(count, most)
+    step[games.game, at] = after - value
+    out = torch.zeros_like(step)
+    running = value.new_zeros(count)
+    for t in range(most - 1, -1, -1):                            # (past a game's end its steps are 0, and so is what runs back from them)
+        running = step[:, t] - discount * trace * running
+        out[:, t] = running
+    return out[games.game, at], float(discount) ** left.float() * mine
+
+
+def credit_scale(games: Games, rate: float) -> float:
+    """
+    What brings advantages that fall off by `rate` a move from a game's end (credit_decay, or discount x trace)
+    to the scale on which the moves' shares average 1: the number of moves over the sum of their shares.
+    """
+    if not games.moves:
+        return 1.0
+    return games.moves / float((float(rate) ** moves_to_end(games).float()).sum())
+
+
+@torch.no_grad()
+def judged(critic: Critic, games: Games, discount: float, trace: float, chunk: int = 16384) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """
+    The critic's advantages for a batch of games [S], as the critic stands (before it has learned from them),
+    and how good it was on them: "critic_loss" (the cross-entropy of its answer against how each move's game
+    ended and how far off), "critic_right" (how often the likeliest of loss / draw / win is what happened),
+    "critic_explains" (the share of the spread of the discounted results its values account for: 1 would be
+    knowing every result beforehand, 0 is no better than one number for all) and "advantage_spread" (the
+    standard deviation of the advantages).
+    """
+    was_training = critic.training
+    critic.eval()
+    logits = torch.cat([critic(games.features[lo:lo + chunk]) for lo in range(0, games.features.size(0), chunk)]) \
+        if games.features.size(0) else games.features.new_zeros(0, 3, DISTANCES)
+    critic.train(was_training)
+    logits = logits[games.row]
+    value = critic_value(logits, discount)
+    advantage, came = critic_advantages(games, value, discount, trace)
+    stats = {"critic_loss": 0.0, "critic_right": 0.0, "critic_explains": 0.0, "advantage_spread": 0.0}
+    if games.moves:
+        outcome, distance = critic_labels(games)
+        spread = float(came.var(unbiased=False))
+        chances = F.softmax(logits.flatten(1), dim=-1).view_as(logits).sum(-1)
+        stats = {"critic_loss": float(F.cross_entropy(logits.flatten(1), outcome * DISTANCES + distance)),
+                 "critic_right": float((chances.argmax(-1) == outcome).float().mean()),
+                 "critic_explains": 1.0 - float((came - value).var(unbiased=False)) / spread if spread > 0 else 0.0,
+                 "advantage_spread": float(advantage.std(unbiased=False))}
+    return advantage, stats
+
+
+def fit_critic(critic: Critic, optimizer, games: Games, passes: int = 1, batch: int = 4096,
+               generator: Optional[torch.Generator] = None, grad_clip: float = 1.0) -> Dict[str, float]:
+    """
+    Teaches the critic the games it has just judged: `passes` times over their moves in a fresh random order,
+    about `batch` moves an update, the cross-entropy of its answer for the position each move was made in
+    against how that move's game ended for the side that made it and how far off the end was.
+    """
+    moves = games.moves
+    if moves == 0 or passes < 1:
+        return {"critic_fit": 0.0}
+    outcome, distance = critic_labels(games)
+    target = outcome * DISTANCES + distance
+    device = games.row.device
+    total = 0.0
+    for _ in range(passes):
+        order = torch.rand(moves, generator=generator, device=device if generator is None else generator.device).argsort().to(device)
+        for take in order.tensor_split(max(1, round(moves / batch))):
+            loss = F.cross_entropy(critic(games.features[games.row[take]]).flatten(1), target[take])
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(critic.parameters(), grad_clip)
+            optimizer.step()
+            total += float(loss.detach()) * take.numel()
+    return {"critic_fit": total / (passes * moves)}
 
 
 def summary(games: Games, think_max: Optional[int] = None) -> Dict[str, float]:
