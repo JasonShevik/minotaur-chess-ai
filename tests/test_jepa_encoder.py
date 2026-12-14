@@ -2190,6 +2190,264 @@ def test_threat_labels_are_asked_for_as_many_rollout_steps_as_the_config_says():
     assert "zthreat_next_found_step3" in stats and "zthreat_next_found_step4" not in stats
 
 
+def material_by_hand(fen: str, plies: int, exact: bool = False) -> torch.Tensor:
+    """
+    [plies, 64, 12] the material head's answers for one position, counted a piece at a time from the search's
+    table: [k - 1, square, kind] pieces of the kind that could legally move to the square after at most k - 1
+    plies (exact: after exactly k - 1), the piece on the square left out. Squares in the position's own frame.
+    """
+    board = chess.Board(fen, chess960=True)
+    table = pr.threat_counts(fen, plies - 1)
+    frame = (lambda s: s) if board.turn == chess.WHITE else (lambda s: s ^ 56)
+    want = torch.zeros(plies, 64, 12)
+    for k in range(plies):
+        for p, piece in board.piece_map().items():
+            kind = piece.piece_type - 1 + (0 if piece.color == board.turn else 6)
+            for s in range(64):
+                could = table[k, p, s] > 0 if exact else table[:k + 1, p, s].any()
+                if s != p and could:
+                    want[k, frame(s), kind] += 1
+    return want
+
+
+def test_material_head_counts_the_pieces_that_could_come_to_each_square():
+    P, N, B, R, Q, K = range(6)                          # the side to move's kinds; the other side's are 6 more
+
+    def labels(fens, plies, **kw):
+        cfg = small_config("squares")
+        source = SearchedThreats(plies - 1, rollout_steps=0)
+        batch = ld.collate_jepa([ld.build_sample(f, random.Random(0), cfg.mask_config(), threats=source) for f in fens])
+        return lje.material_counts(batch.threats, lje.piece_kinds(batch.full), plies, **kw), batch
+
+    # 1. e4 e5 2. Nf3 Nc6, white to move: what could come to e5, and to h2 where white's own pawn stands
+    italian = ld.normalize_fen("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")
+    counts, batch = labels([italian], 3)
+    assert counts.shape == (1, 3, 64, 12)
+    e5, h2 = chess.E5, chess.H2
+
+    def kinds(k, square):
+        return {i: int(n) for i, n in enumerate(counts[0, k - 1, square].tolist()) if n}
+
+    assert kinds(1, e5) == {N: 1}, "as the position stands only the knight on f3 can move to e5"
+    assert kinds(2, e5) == {P: 1, N: 1, 6 + N: 1}, "a move on: the d-pawn from d4, and black's knight once e5 is taken"
+    assert kinds(3, e5) == {P: 2, N: 1, 6 + P: 2, 6 + N: 1, 6 + B: 1, 6 + Q: 1}
+    assert kinds(1, h2) == {}, "nothing can move to a square its own side's piece stands on"
+    assert kinds(2, h2) == {N: 1, R: 1}, "once the pawn has moved: the knight and the rook"
+
+    # the piece on a square is not counted for it, though the search's table has it going away and coming back
+    table = pr.threat_counts(italian, 2)
+    assert sum(bool(table[:, s, s].any()) for s in range(64)) > 0
+    kinds_here = lje.piece_kinds(batch.full)
+    assert float((counts * kinds_here[:, None]).sum()) > 0, "another piece of the same kind is counted"
+    assert torch.equal(counts[0], material_by_hand(italian, 3))
+
+    # every position, whoever is to move: the answers are in the position's own frame and by the side to move
+    for fen in FENS:
+        got, batch = labels([fen], 3)
+        assert torch.equal(got[0], material_by_hand(fen, 3)), fen
+        exact = labels([fen], 3, exact=True)[0]
+        assert torch.equal(exact[0], material_by_hand(fen, 3, exact=True)), fen
+        assert torch.equal(exact[0, 0], got[0, 0]) and torch.all(exact <= got), "the same thing at k = 1"
+        assert torch.all(got[0, 1:] >= got[0, :-1]), "within k plies: a piece that could come stays counted"
+        assert torch.all(got[0] <= lje.piece_counts(batch.full)[0]), "never more than there are pieces of the kind"
+        mirrored = ld.normalize_fen(chess.Board(fen, chess960=True).mirror().fen())
+        assert torch.equal(labels([mirrored], 3)[0], got), f"the same position with the colours changed: {fen}"
+
+    # the head: one pass answers every k and square; it reads z normalized; its weights
+    cfg = small_config("squares", zmaterial_weight=1.0, zmaterial_plies=3, zmaterial_hidden=24, zmaterial_dim=8)
+    torch.manual_seed(0)
+    head = lje.ZMaterialHead(cfg)
+    z = torch.randn(4, 64)
+    out = head(z)
+    assert out.shape == (4, 3, 64, 12)
+    assert torch.allclose(out, head(2.5 * z + 1.0), atol=1e-4) and torch.equal(lje.held_fixed(head, z), out)
+    h, d, name = 24, 8, lje.ZMaterialHead.NAME_DIM
+    expected = (64 * h + h) + 2 * h + (h * 12 * d + 12 * d) + (3 * name * h + h) + 2 * h + (h * (d + 12) + d + 12) \
+        + (8 + 8 + 3) * name
+    assert lje.count_parameters(head) == expected == lje.describe(cfg)["zmaterial_head_params"]
+    assert lje.describe(small_config("squares"))["zmaterial_head_params"] == 0
+
+    # targets: positions without a label keep their row, answer 0 everywhere and are not graded
+    class Half(SearchedThreats):
+        def counts(self, fen):
+            return (None, ld.THREATS_NONE) if fen == FENS[1] else super().counts(fen)
+
+    batch = ld.collate_jepa([ld.build_sample(f, random.Random(0), cfg.mask_config(), threats=Half(2, rollout_steps=0))
+                             for f in FENS])
+    counts, graded = head.targets(batch.threats, batch.full)
+    assert graded.tolist() == [True, False, True, True, True] and float(counts[1].abs().sum()) == 0
+    for row in (0, 2, 3, 4):
+        assert torch.equal(counts[row], material_by_hand(FENS[row], 3))
+    shallow = ld.collate_jepa([ld.build_sample(f, random.Random(0), cfg.mask_config(), threats=SearchedThreats(1, rollout_steps=0))
+                               for f in FENS])
+    try:
+        head.targets(shallow.threats, shallow.full)
+        raise AssertionError("labels one ply deep cannot answer for three plies")
+    except ValueError:
+        pass
+
+    # scores: the truth scores perfectly; mistakes are counted per position and per k; unlabelled rows are left out
+    loss, scores = lje.material_scores(counts.clone(), counts, graded)
+    assert float(loss) == 0 and scores["wrong"] == 0 and scores["squares"] == 1 and scores["error"] == 0
+    assert abs(scores["labelled"] - 0.8) < 1e-6
+    said = counts.clone()
+    said[0, 1, 5, :3] += 1.0                             # three counts of one square, at k = 2, in one position
+    said[1] = 7.0                                        # (no label: whatever is said of it)
+    loss, scores = lje.material_scores(said, counts, graded)
+    assert abs(scores["wrong_2"] - 3 / 4) < 1e-6 and scores["wrong_1"] == 0 and scores["wrong_3"] == 0
+    assert abs(scores["wrong"] - 0.25) < 1e-6 and abs(scores["squares_2"] - (1 - 1 / (4 * 64))) < 1e-6
+    assert abs(scores["error_2"] - 3 / (4 * 768)) < 1e-6
+    assert abs(float(loss) - 0.5 * 3 / (4 * 3 * 768)) < 1e-9, "smooth L1: half a square for an error of one piece"
+    rows = lje.material_row_losses(said, counts, graded)
+    assert abs(float(rows.mean() - loss)) < 1e-9 and float(rows[1]) == 0 and float(rows[0]) > 0
+    assert lje.material_scores(said, counts, graded, with_scores=False)[1] == {}
+    nothing = lje.material_scores(said, counts, torch.zeros(5, dtype=torch.bool))
+    assert float(nothing[0]) == 0 and nothing[1]["labelled"] == 0
+
+    # the configuration
+    for bad in (dict(zmaterial_weight=-1.0), dict(zmaterial_weight=1.0, zmaterial_plies=0),
+                dict(zmaterial_weight=1.0, zmaterial_fit_weight=0.0), dict(zmaterial_weight=1.0, zmaterial_dim=0),
+                dict(zhead_fit="online", zmaterial_weight=1.0, zmaterial_next_weight=1.0)):
+        try:
+            small_config("squares", **bad).validate()
+            raise AssertionError(f"{bad} should be refused")
+        except ValueError:
+            pass
+    deep = lambda **kw: small_config("squares", **kw).threat_label_plies      # noqa: E731
+    assert deep() == -1 and deep(zthreat_weight=1.0, zthreat_plies=3) == 3
+    assert deep(zmaterial_weight=1.0, zmaterial_plies=3) == 2, "k plies take labels k - 1 deep"
+    assert deep(zthreat_weight=1.0, zthreat_plies=3, zmaterial_weight=1.0, zmaterial_plies=4) == 3
+    assert deep(zthreat_weight=1.0, zthreat_plies=1, zmaterial_next_weight=1.0, zmaterial_plies=4) == 3
+    only = small_config("squares", zmaterial_masked_weight=1.0, mask_weight=0.0, anticollapse_views="full")
+    assert only.uses_material and not only.uses_threats and only.uses_masked_view and only.zmaterial_judges_predictions
+    assert lje.JEPAConfig.from_dict(only.to_dict()) == only
+
+
+def test_material_head_learns_from_real_z_and_judges_predictions_held_fixed():
+    """
+    The material head on the three z, as the legal-threat head: asked about the position's own z it learns with
+    the encoder; judging a prediction it is held fixed and learns from real positions' z instead. It is built
+    last, so every other weight starts as without it, and it takes its answers from the threat labels whether
+    or not the model has a threat head.
+    """
+    kw = dict(transformer_layers=0, readout="mean", move_encoding="rank_file", zpred_hidden=64, zthreat_plies=1,
+              zthreat_dim=8, zthreat_hidden=12, zthreat_mode="count", zmaterial_plies=3, zmaterial_hidden=24, zmaterial_dim=8)
+    rnd = random.Random(2)
+    cfg = small_config("squares", **kw)
+    source = SearchedThreats(2, rollout_steps=2)
+    samples = [ld.build_sample(f, rnd, cfg.mask_config(), rollout_steps=3, threats=source) for f in FENS]
+    batch = ld.collate_jepa(samples)
+    weights = [1.0, 0.5, 0.25]                          # three moves ahead; the first two positions have labels
+
+    def build(seed=0, **weights_kw):
+        torch.manual_seed(seed)
+        return lje.LabyrinthJEPA(small_config("squares", **kw, **weights_kw))
+
+    def reached(term, *parts):
+        out = []
+        for part in parts:
+            params = [p for p in part.parameters() if p.requires_grad]
+            grads = torch.autograd.grad(term, params, retain_graph=True, allow_unused=True)
+            out.append(any(g is not None and float(g.abs().sum()) > 0 for g in grads))
+        return out
+
+    def losses(model, b=batch, **more):
+        return model.losses(b, rng=torch.Generator().manual_seed(0), rollout_weights=weights, **more)
+
+    base, control = build(), build(zpred_weight=1.0)
+    assert base.zmaterial_head is None and not base.config.uses_material
+    arms = {"zmaterial_next": (dict(zmaterial_next_weight=1.0), base, "next_predictor"),
+            "zmaterial_masked": (dict(zmaterial_masked_weight=1.0, zpred_weight=1.0), control, "full_predictor")}
+    for name, (weights_kw, without, predictor_name) in arms.items():
+        model = build(**weights_kw)
+        theirs, ours = without.state_dict(), model.state_dict()
+        assert all(torch.equal(v, ours[k]) for k, v in theirs.items()), f"{name}: the other weights start as without it"
+        assert {k.split(".")[0] for k in set(ours) - set(theirs)} == {"zmaterial_head"}
+        head, predictor = model.zmaterial_head, getattr(model, predictor_name)
+        out = losses(model)
+        assert {name, "zmaterial_fit"} <= set(out.terms) and abs(float(sum(out.terms.values()) - out.total)) < 1e-4, name
+        assert reached(out.terms["zmaterial_fit"], head, model.encoder, predictor) == [True, False, False], \
+            f"{name}: the head learns from the target encoder's z alone"
+        assert reached(out.terms[name], head, model.encoder, predictor) == [False, True, True], \
+            f"{name}: a prediction is judged with the head held fixed"
+        for key in ("loss_zmaterial_fit", f"loss_{name}"):
+            assert math.isfinite(out.stats[key]) and out.stats[key] > 0, key
+        for key in ("error", "wrong", "squares", "wrong_1", "error_3", "squares_2", "labelled"):
+            assert out.stats[f"{name}_{key}"] >= 0 and out.stats[f"zmaterial_fit_{key}"] >= 0, key
+        assert out.stats[f"{name}_labelled"] == 1.0
+        if name == "zmaterial_next":                    # the two labelled steps, and their weighted mean; not the third
+            each = [out.stats[f"{name}_wrong_step{k}"] for k in (1, 2)]
+            assert abs(out.stats[f"{name}_wrong"] - (each[0] + 0.5 * each[1]) / 1.5) < 1e-3
+            assert f"{name}_wrong_step3" not in out.stats and "loss_next_3" in out.stats
+
+    # asked about the position's own z, the head and the encoder learn together
+    model = build(zmaterial_weight=1.0)
+    assert all(torch.equal(v, model.state_dict()[k]) for k, v in base.state_dict().items())
+    out = losses(model)
+    assert "zmaterial" in out.terms and "zmaterial_fit" not in out.terms
+    assert reached(out.terms["zmaterial"], model.zmaterial_head, model.encoder, model.next_predictor) == [True, True, False]
+    whole = model.encoder(batch.full, rng=torch.Generator().manual_seed(0))
+    expected, _ = lje.material_scores(model.zmaterial_head(whole.z), *model.zmaterial_head.targets(batch.threats, batch.full))
+    assert abs(float(out.terms["zmaterial"]) - float(expected)) < 1e-5
+    assert out.stats["zmaterial_wrong"] > 0 and 0 <= out.stats["zmaterial_squares_1"] <= 1
+
+    # zhead_fit "online": the fit is the own-z term, so it reaches the encoder; predictions are still judged held fixed
+    model = build(zhead_fit="online", zmaterial_next_weight=1.0, zmaterial_masked_weight=1.0, zmaterial_fit_weight=0.5)
+    out = losses(model)
+    assert {"zmaterial_fit", "zmaterial_next", "zmaterial_masked"} <= set(out.terms) and model.full_predictor is not None
+    assert reached(out.terms["zmaterial_fit"], model.zmaterial_head, model.encoder, model.next_predictor) == [True, True, False]
+    assert reached(out.terms["zmaterial_next"], model.zmaterial_head, model.encoder, model.next_predictor) == [False, True, True]
+    assert reached(out.terms["zmaterial_masked"], model.zmaterial_head, model.encoder, model.full_predictor) == [False, True, True]
+    assert abs(float(sum(out.terms.values()) - out.total)) < 1e-4
+    assert abs(float(out.terms["zmaterial_fit"]) - 0.5 * out.stats["loss_zmaterial_fit"]) < 1e-6, "its fit weight"
+
+    # beside the threat head: built after it, and the threat head's part is what it was (it reads its own plies
+    # of labels that are deeper than it needs)
+    threats_only = build(zhead_fit="online", zthreat_next_weight=1.0, zthreat_masked_weight=1.0)
+    both = build(zhead_fit="online", zthreat_next_weight=1.0, zthreat_masked_weight=1.0, zmaterial_next_weight=1.0,
+                 zmaterial_masked_weight=1.0)
+    theirs, ours = threats_only.state_dict(), both.state_dict()
+    assert all(torch.equal(v, ours[k]) for k, v in theirs.items()), "the threat head and everything else start the same"
+    assert {k.split(".")[0] for k in set(ours) - set(theirs)} == {"zmaterial_head"}
+    assert both.config.threat_label_plies == 2 and threats_only.config.threat_label_plies == 1
+    alone, together = losses(threats_only), losses(both)
+    for name in ("zthreat_fit", "zthreat_next", "zthreat_masked", "mask", "next"):
+        assert abs(float(alone.terms[name]) - float(together.terms[name])) < 1e-6, name
+    assert {"zmaterial_fit", "zmaterial_next", "zmaterial_masked"} <= set(together.terms)
+    assert abs(float(sum(together.terms.values()) - together.total)) < 1e-4
+    shallow = ld.collate_jepa([ld.build_sample(f, random.Random(2), cfg.mask_config(), rollout_steps=3,
+                                               threats=SearchedThreats(1, rollout_steps=2)) for f in FENS])
+    assert abs(float(losses(threats_only, shallow).terms["zthreat_fit"]) - float(alone.terms["zthreat_fit"])) < 1e-6, \
+        "labels one ply deep say the same to the threat head"
+
+    # with the unpooling decisions' reward, each position is charged its own share
+    unpool = small_config("unpool", zmaterial_weight=1.0, zmaterial_plies=3, zmaterial_hidden=24, zmaterial_dim=8)
+    torch.manual_seed(0)
+    out = lje.LabyrinthJEPA(unpool).losses(batch, rng=torch.Generator().manual_seed(0), rollout_weights=weights)
+    assert torch.isfinite(out.total) and "rl" in out.terms and "zmaterial" in out.terms
+
+    # batches the head cannot use, or can use only in part
+    plain = ld.collate_jepa([ld.build_sample(f, random.Random(i), cfg.mask_config(), rollout_steps=3) for i, f in enumerate(FENS)])
+    try:
+        losses(build(zmaterial_weight=1.0), plain)
+        raise AssertionError("the head needs the batch's threat labels")
+    except ValueError:
+        pass
+    own_only = ld.collate_jepa([ld.build_sample(f, random.Random(i), cfg.mask_config(), rollout_steps=3,
+                                                threats=SearchedThreats(2, rollout_steps=0)) for i, f in enumerate(FENS)])
+    out = losses(build(zmaterial_next_weight=1.0), own_only)
+    assert "zmaterial_fit" in out.terms and "zmaterial_next" not in out.terms, "no labelled rollout positions: nothing to judge"
+
+    class Half(SearchedThreats):
+        def counts(self, fen):
+            return (None, ld.THREATS_NONE) if fen == FENS[1] else super().counts(fen)
+
+    partly = ld.collate_jepa([ld.build_sample(f, random.Random(i), cfg.mask_config(), threats=Half(2, rollout_steps=0))
+                              for i, f in enumerate(FENS)])
+    out = losses(build(zmaterial_weight=1.0), partly)
+    assert torch.isfinite(out.total) and abs(out.stats["zmaterial_labelled"] - (len(FENS) - 1) / len(FENS)) < 1e-6
+
+
 # ##### ##### ##### ##### #####
 #   Runner
 

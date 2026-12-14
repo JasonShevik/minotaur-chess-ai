@@ -307,6 +307,69 @@ def test_a_run_with_the_legal_threat_head_reads_the_labellers_database():
             assert result["final"]["val_zthreat_fit_labelled"] == 1.0 and result["final"]["val_loss_zthreat_fit"] > 0
 
 
+def test_a_run_with_the_material_head_takes_its_answers_from_the_threat_labels():
+    """
+    The material head is graded against the legal-threat labels, with or without a threat head beside it: the
+    run asks for labels as deep as the deeper of the two needs, logs the head, and examines it.
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        cache = make_cache(tmp)
+        db = os.path.join(tmp, "labels.db")
+        rl.label(db_path=db, cache_dir=cache, split="train", depth=2, workers=0, order_seed=0, rollout_plies=2,
+                 kind="threats", log=quiet)
+        sizes = dict(transformer_layers=0, move_encoding="rank_file", rollout_start_steps=3, rollout_max_steps=3,
+                     zhead_fit="online", zmaterial_next_weight=1.0, zmaterial_masked_weight=1.0, zmaterial_plies=3,
+                     zmaterial_hidden=24, zmaterial_dim=8)
+        cfg = tiny_config("squares", zthreat_stage_positions=16, **sizes)     # (a threat curriculum, and no threat head)
+        assert cfg.uses_material and not cfg.uses_threats and cfg.threat_label_plies == 2
+        messages = []
+        run = tiny_run(cache, os.path.join(tmp, "run"), total_steps=4, eval_every=0, probe_positions=0, threat_db=db,
+                       threat_compute=False, grad_terms_every=2)
+        result = tj.train(cfg, run, log=messages.append)
+        steps = [h for h in result["history"] if "loss" in h]
+        assert len(steps) == 4
+        assert any("legal-threat labels to 2 plies" in m for m in messages)
+        for h in steps:
+            assert h["threats_stored"] == 1.0 and "threat_weights" not in h, "labels from the database; no threat head"
+            assert h["zmaterial_fit_labelled"] == 1.0 and h["zmaterial_next_labelled"] == 1.0
+            assert {"loss_zmaterial_fit", "loss_zmaterial_next", "loss_zmaterial_masked", "zmaterial_fit_wrong_3",
+                    "zmaterial_fit_error", "zmaterial_masked_squares_1"} <= set(h)
+            assert "zmaterial_next_wrong_step2" in h and "zmaterial_next_wrong_step3" not in h, "two rollout positions have labels"
+            assert not any(key.startswith(("loss_zthreat", "zthreat_")) for key in h)
+        assert not any("threat curriculum" in m for m in messages)
+        assert any("material real z=" in m and "counts wrong a position" in m for m in messages), "the log shows the head"
+        norms = [h for h in result["history"] if "grad_terms" in h][-1]["grad_terms"]["norms"]
+        assert {"zmaterial_fit", "zmaterial_next", "zmaterial_masked"} <= set(norms) and norms["zmaterial_fit"]["encoder"] > 0
+        final = result["final"]                         # validation positions are not in the database: ungraded
+        assert final["val_zmaterial_fit_labelled"] == 0.0 and final["val_loss_zmaterial_fit"] == 0.0
+        # the run carries on from its checkpoint with the head's weights
+        saved = torch.load(os.path.join(tmp, "run", "last.pt"), map_location="cpu", weights_only=False)
+        assert any(key.startswith("zmaterial_head.") for key in saved["model"])
+
+        if pr.USING_C:
+            # beside a threat head two plies shallower: the labels are as deep as the material head needs, the
+            # threat head has its own curriculum, and the exam grades both on searched validation positions
+            both = tiny_config("squares", zthreat_next_weight=1.0, zthreat_plies=1, zthreat_head="bilinear", zthreat_dim=8,
+                               zthreat_start_plies=0, zthreat_stage_positions=16, rollout_ramp_fraction=0.5, **sizes)
+            assert both.threat_label_plies == 2
+            messages = []
+            result = tj.train(both, tiny_run(cache, None, total_steps=3, eval_every=0, probe_positions=0, threat_db=None,
+                                             exam=True, exam_positions=16, exam_batch_size=8, exam_workers=0),
+                              log=messages.append)
+            assert any("legal-threat labels to 2 plies" in m for m in messages)
+            last = [h for h in result["history"] if "loss" in h][-1]
+            assert last["threats_searched"] == 1.0 and len(last["threat_weights"]) == 2
+            assert {"loss_zthreat_fit", "loss_zthreat_next", "loss_zmaterial_fit", "loss_zmaterial_next"} <= set(last)
+            final = result["final"]
+            assert final["val_zmaterial_fit_labelled"] == 1.0 and final["val_loss_zmaterial_fit"] > 0
+            parts = [key for key in final if key.startswith("exam_loss_")]
+            assert {"exam_loss_zmaterial_fit", "exam_loss_zmaterial_next", "exam_loss_zmaterial_masked",
+                    "exam_loss_zthreat_fit"} <= set(parts)
+            assert abs(final["exam_loss"] - sum(final[key] for key in parts)) < 1e-4, "the exam's loss is its parts"
+            assert final["exam_zmaterial_fit_wrong_3"] > 0 and 0 <= final["exam_zmaterial_fit_squares_1"] <= 1
+            assert any("material counts wrong a position per ply" in m for m in messages), "the exam's line shows it"
+
+
 def heads_config(**kw) -> lje.JEPAConfig:
     """A tiny concat encoder with the decoder judging its own z, the predicted next z and the predicted whole z."""
     base = dict(gat_style="concat", readout="concat", readout_hidden=32, transformer_layers=0, move_encoding="rank_file",

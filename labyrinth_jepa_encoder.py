@@ -53,18 +53,20 @@ board instead, with answers the rules of chess give (no engine, no game results)
                      a decoder of the whole position. Its outputs are in board order, so z has to say
                      where every piece is, left and right included (a mirror-blind z cannot).
 
-Three heads read nothing but z, as whatever uses the trained encoder will, and can judge a PREDICTED z by the
+Four heads read nothing but z, as whatever uses the trained encoder will, and can judge a PREDICTED z by the
 board it should stand for: the position decoder above, a legal-move head (given z and a move named by
-its squares' files and ranks: is the move legal?), and the legal-threat head described further down. Each
-can be asked about three z:
+its squares' files and ranks: is the move legal?), and the legal-threat head and the material head described
+further down. Each can be asked about three z:
 
-    the position's own z      decode_weight, zlegal_weight, zthreat_weight: the online encoder's z of the whole
-                              board. The loss trains the head and the encoder together (not a prediction).
-    the predicted next z      decode_next_weight, zlegal_next_weight, zthreat_next_weight: the next-position
-                              predictor's output, judged against the position the move leads to.
-    the predicted whole z     decode_masked_weight, zlegal_masked_weight, zthreat_masked_weight: the whole-board
-                              predictor's output from the masked board's z, judged against the whole board
-                              (with zpred_weight 0 the predictor learns from these heads alone).
+    the position's own z      decode_weight, zlegal_weight, zthreat_weight, zmaterial_weight: the online encoder's
+                              z of the whole board. The loss trains the head and the encoder together (not a
+                              prediction).
+    the predicted next z      decode_next_weight, zlegal_next_weight, zthreat_next_weight, zmaterial_next_weight:
+                              the next-position predictor's output, judged against the position the move leads to.
+    the predicted whole z     decode_masked_weight, zlegal_masked_weight, zthreat_masked_weight,
+                              zmaterial_masked_weight: the whole-board predictor's output from the masked board's
+                              z, judged against the whole board (with zpred_weight 0 the predictor learns from
+                              these heads alone).
 
 For the two predicted z the head learns only from the target encoder's z of real positions (no gradient
 reaches the encoder that way) and is held fixed while it judges a prediction, so that loss moves the
@@ -105,6 +107,28 @@ ply adds some for both sides.
 
 Only pieces' rows are graded (an empty square has nothing to threaten with), and only positions that have a
 label; squares are in the graph's frame, the side to move at the bottom.
+
+The material head (zmaterial_*) is graded against the same labels read the other way round: not where a piece
+could go, but what could come to a square. For every square of the board, with a piece on it or not, and for
+k = 1, ..., zmaterial_plies: how many of the side to move's pawns, knights, bishops, rooks, queens and kings,
+then of the other side's (twelve counts, in piece_counts' order), could legally move to the square within k
+plies: after at most k - 1 plies of legal play, the move to the square being one more. As for the threats,
+both sides' pieces are asked after every sequence, each as if it were its side's turn, so at k = 1 the counts
+are of the pieces of either side that could move there as the position stands. A piece counts once, however
+many sequences bring it there, and as the kind it is now; the piece that stands on the square is not counted
+for it (a piece of its own side comes there only in the lines where it has left or been taken, by the rules
+alone). zmaterial_exact asks instead for the pieces that could move there after exactly k - 1 plies.
+
+    zmaterial_plies   the head answers for k = 1, ..., this many; the labels must be this - 1 plies deep, so
+                      beside a threat head at zthreat_plies, up to zthreat_plies + 1 asks for no deeper search.
+    the head          an MLP turns z into one vector for each of the twelve kinds, another turns a square's file
+                      and rank and k into one vector, and a count is their product (plus a bias per count, which
+                      the second MLP gives): one pass answers for every square and every k. The counts are whole
+                      numbers and the loss is the smooth L1 loss on them. material_head_fit.py fits the head
+                      alone on the board itself and on a frozen z.
+
+Every square of every position that has a label is graded. The positions that have labels are the threat
+head's (zthreat_rollout_steps, zthreat_branches, zthreat_tree_labels), whether or not the model has one.
 
 The encoder:
 
@@ -399,6 +423,20 @@ class JEPAConfig:
     zthreat_start_plies: int = 1        # the curriculum: plies 0 to this are graded from the start, and one
     zthreat_stage_positions: int = 0    # more every this many training positions (0: all of them from the start)
 
+    # ----- The material head (reads only z too, graded against the legal-threat labels; see the module docstring) -----
+    zmaterial_weight: float = 0.0       # on the position's own (online) z; with all three at 0 there is no head
+    zmaterial_next_weight: float = 0.0  # ... on the predicted next z, against the next position's labels (the
+                                        # positions the threat labels cover: zthreat_rollout_steps and the two below it)
+    zmaterial_masked_weight: float = 0.0  # ... on the whole-board z predicted from the masked board's z
+    zmaterial_fit_weight: float = 1.0   # with zhead_fit "online": the weight of the head's own learning from the
+                                        # position's z, which trains the encoder too (as zthreat_fit_weight)
+    zmaterial_plies: int = 2            # the head answers for k = 1, ..., this many plies (the labels must be this - 1
+                                        # plies deep: beside a threat head, up to zthreat_plies + 1 costs no more search)
+    zmaterial_exact: bool = False       # False: the pieces that could come to a square within k plies; True: those
+                                        # that could move there after exactly k - 1 plies of play
+    zmaterial_hidden: int = 1024        # the head's two MLPs (one for z, one for the square and k) have this hidden
+    zmaterial_dim: int = 128            # width, and compare vectors of this size, one per piece kind from z
+
     # ----- Objectives -----
     mask_weight: float = 1.0
     next_weight: float = 1.0
@@ -524,7 +562,8 @@ class JEPAConfig:
         regularized = self.anticollapse != "none" and (self.anticollapse_views in ("both", "masked")
                                                        or self.anticollapse_squares)
         return (self.mask_weight > 0 or self.zpred_weight > 0 or self.decode_masked_weight > 0
-                or self.zlegal_masked_weight > 0 or self.zthreat_masked_weight > 0 or regularized)
+                or self.zlegal_masked_weight > 0 or self.zthreat_masked_weight > 0
+                or self.zmaterial_masked_weight > 0 or regularized)
 
     @property
     def decodes_predictions(self) -> bool:
@@ -542,6 +581,22 @@ class JEPAConfig:
     def uses_threats(self) -> bool:
         """Whether the model has the legal-threat head (and its batches must carry threat labels)."""
         return self.zthreat_weight > 0 or self.zthreat_judges_predictions
+
+    @property
+    def zmaterial_judges_predictions(self) -> bool:
+        return self.zmaterial_next_weight > 0 or self.zmaterial_masked_weight > 0
+
+    @property
+    def uses_material(self) -> bool:
+        """Whether the model has the material head (its batches must carry threat labels too: its answers are read off them)."""
+        return self.zmaterial_weight > 0 or self.zmaterial_judges_predictions
+
+    @property
+    def threat_label_plies(self) -> int:
+        """How many plies deep the batches' legal-threat labels must be for the heads graded against them
+        (-1: the model has no such head, and its batches need no labels)."""
+        return max(self.zthreat_plies if self.uses_threats else -1,
+                   self.zmaterial_plies - 1 if self.uses_material else -1)
 
     @property
     def mark_dim(self) -> int:
@@ -672,9 +727,11 @@ class JEPAConfig:
             raise ValueError(f"zhead_fit must be one of {ZHEAD_FITS}")
         if self.zhead_fit == "online" and ((self.decodes_predictions and self.decode_weight > 0)
                                            or (self.zlegal_judges_predictions and self.zlegal_weight > 0)
-                                           or (self.zthreat_judges_predictions and self.zthreat_weight > 0)):
+                                           or (self.zthreat_judges_predictions and self.zthreat_weight > 0)
+                                           or (self.zmaterial_judges_predictions and self.zmaterial_weight > 0)):
             raise ValueError("with zhead_fit 'online' a head judging predictions already learns from the online z "
-                             "of the whole board: leave decode_weight / zlegal_weight / zthreat_weight at 0")
+                             "of the whole board: leave decode_weight / zlegal_weight / zthreat_weight / "
+                             "zmaterial_weight at 0")
         if min(self.zthreat_weight, self.zthreat_next_weight, self.zthreat_masked_weight, self.zthreat_count_weight) < 0:
             raise ValueError("the legal-threat head's weights must be at least 0")
         if self.zthreat_fit_weight <= 0:
@@ -687,6 +744,12 @@ class JEPAConfig:
             raise ValueError("need 0 <= zthreat_start_plies <= zthreat_plies and zthreat_stage_positions >= 0")
         if self.zthreat_dim < 1 or self.zthreat_hidden < 1:
             raise ValueError("zthreat_dim and zthreat_hidden must be at least 1")
+        if min(self.zmaterial_weight, self.zmaterial_next_weight, self.zmaterial_masked_weight) < 0:
+            raise ValueError("the material head's weights must be at least 0")
+        if self.zmaterial_fit_weight <= 0:
+            raise ValueError("zmaterial_fit_weight must be above 0: it is what the head itself learns from")
+        if self.zmaterial_plies < 1 or self.zmaterial_hidden < 1 or self.zmaterial_dim < 1:
+            raise ValueError("zmaterial_plies, zmaterial_hidden and zmaterial_dim must be at least 1")
         if not 0 < self.rollout_ramp_fraction <= 1 or self.rollout_step_decay <= 0:
             raise ValueError("need 0 < rollout_ramp_fraction <= 1 and rollout_step_decay > 0")
         if not 0 <= self.mask_min_ratio <= self.mask_max_ratio <= 1:
@@ -1656,6 +1719,121 @@ def threat_schedule(config: JEPAConfig, positions_seen: int) -> List[float]:
     return weights
 
 
+MATERIAL_KINDS = 12      # the side to move's pawns, knights, bishops, rooks, queens and kings, then the other side's
+
+
+def piece_kinds(graphs: ld.GraphBatch) -> torch.Tensor:
+    """[B, 64, MATERIAL_KINDS] which kind of piece stands on each square, one-hot in piece_counts' order (all 0: none)."""
+    x = graphs.x.view(graphs.num_graphs, 64, -1).float()
+    hostile, pieces = x[..., :1], x[..., 1:7]
+    return torch.cat([pieces * (1 - hostile), pieces * hostile], dim=-1)
+
+
+def material_counts(threats: ld.ThreatBatch, kinds: torch.Tensor, plies: int, exact: bool = False) -> torch.Tensor:
+    """
+    The material head's answers for R positions, read off their legal-threat labels: [R, plies, 64, MATERIAL_KINDS]
+    (float, whole numbers). [r, k - 1, s, c]: how many pieces of kind c could legally move to square s within k
+    plies, that is after at most k - 1 plies of play (exact: after exactly k - 1). kinds: piece_kinds of the same
+    positions (or the same thing from another source: [R, 64, MATERIAL_KINDS], 1 where a piece of the kind stands).
+    A piece is not counted for the square it stands on. A position without a label has 0 everywhere, and is not
+    to be graded (threats.origin says which those are).
+    """
+    if threats.layers < plies:
+        raise ValueError(f"the material head answers for {plies} plies, which takes labels {plies - 1} plies deep; "
+                         f"these reach {threats.layers - 1}")
+    can = threats.dense()[:, :plies] > 0                         # [R, k - 1, piece square, target square]
+    if not exact:
+        can = can.cumsum(1) > 0                                  # ... after at most k - 1 plies
+    can = can & ~torch.eye(64, dtype=torch.bool, device=can.device)
+    return torch.einsum("rkps,rpc->rksc", can.to(kinds.dtype), kinds)
+
+
+class ZMaterialHead(nn.Module):
+    """
+    What could come to a square? From z of a position (layer-normalized), a square named by its file and rank in
+    the position's frame (the side to move at the bottom) and a number of plies k: how many of the side to move's
+    pawns, knights, bishops, rooks, queens and kings, then of the other side's (MATERIAL_KINDS numbers, in
+    piece_counts' order), could legally move to the square within k plies (material_counts has the rules; the
+    module docstring says more).
+
+    An MLP turns z into one vector per piece kind, another turns the square's name and k into one vector, and
+    their dot products (plus a bias per count, which the second MLP gives) are the counts, so one pass answers
+    for every square and every k from 1 to zmaterial_plies. Nothing but z says what the position is.
+    """
+
+    NAME_DIM = 32
+
+    def __init__(self, config: JEPAConfig):
+        super().__init__()
+        c = config
+        self.plies, self.exact = c.zmaterial_plies, c.zmaterial_exact
+        self.names = nn.ModuleList([nn.Embedding(8, self.NAME_DIM), nn.Embedding(8, self.NAME_DIM),
+                                    nn.Embedding(self.plies, self.NAME_DIM)])            # file, rank, k
+        self.position = _mlp([c.z_dim, c.zmaterial_hidden, MATERIAL_KINDS * c.zmaterial_dim])
+        self.query = _mlp([3 * self.NAME_DIM, c.zmaterial_hidden, c.zmaterial_dim + MATERIAL_KINDS])
+        square = torch.arange(64).repeat(self.plies)                    # query (k - 1) * 64 + square
+        k = torch.arange(self.plies).repeat_interleave(64)
+        self.register_buffer("parts", torch.stack([square % 8, square // 8, k]), persistent=False)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """z [R, z_dim] -> [R, plies, 64, MATERIAL_KINDS]: [row, k - 1, square, kind], the counts as real numbers."""
+        query = self.query(torch.cat([names(part) for names, part in zip(self.names, self.parts)], dim=-1))
+        position = self.position(F.layer_norm(z, z.shape[-1:])).view(z.size(0), MATERIAL_KINDS, -1)
+        counts = (torch.einsum("rcd,qd->rqc", position, query[:, :-MATERIAL_KINDS]) * position.size(-1) ** -0.5
+                  + query[:, -MATERIAL_KINDS:])
+        return counts.view(z.size(0), self.plies, 64, MATERIAL_KINDS)
+
+    def targets(self, threats: ld.ThreatBatch, graphs: ld.GraphBatch) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        What the head is graded against for the positions of `graphs` (whole boards, never a masked view):
+        (material_counts [R, plies, 64, MATERIAL_KINDS]; graded [R], True for the positions that have a label).
+        """
+        return (material_counts(threats, piece_kinds(graphs), self.plies, self.exact),
+                threats.origin != ld.THREATS_NONE)
+
+
+def material_scores(predicted: torch.Tensor, counts: torch.Tensor, graded: torch.Tensor,
+                    with_scores: bool = True) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """
+    The material head's loss against ZMaterialHead.targets' (counts, graded): the smooth L1 loss, averaged over
+    every count of the positions that have a label (every k weighs the same). Scores, each over all k and for
+    each k by itself ("_k", k from 1):
+      "error"     how far off a count is on average, in pieces
+      "wrong"     the counts whose rounded answer is not the truth, per position (of 64 squares x 12 kinds = 768)
+      "squares"   the share of squares with all twelve counts right
+    and "labelled", the share of the positions that have a label. with_scores False: the loss alone, and no scores.
+    """
+    rows = graded.to(predicted.dtype)
+    n_rows = rows.sum().clamp_min(1)
+    per = F.smooth_l1_loss(predicted, counts, reduction="none").mean((1, 2, 3))          # [R]
+    loss = (per * rows).sum() / n_rows
+    scores: Dict[str, float] = {}
+    if with_scores:
+        with torch.no_grad():
+            keep = rows[:, None]
+            off = (predicted - counts).abs().mean((2, 3))                                # [R, plies]
+            right = predicted.round() == counts                                          # [R, plies, 64, kinds]
+            wrong = (~right).sum((2, 3)).to(predicted.dtype)
+            squares = right.all(-1).to(predicted.dtype).mean(-1)
+            for key, value in (("error", off), ("wrong", wrong), ("squares", squares)):
+                by_k = (value * keep).sum(0) / n_rows
+                scores[key] = float(by_k.mean())
+                scores.update({f"{key}_{k}": float(v) for k, v in enumerate(by_k, start=1)})
+            scores["labelled"] = float(rows.mean())
+    return loss, scores
+
+
+@torch.no_grad()
+def material_row_losses(predicted: torch.Tensor, counts: torch.Tensor, graded: torch.Tensor) -> torch.Tensor:
+    """
+    [R] each position's own share of material_scores' loss (their mean is that loss; a position without a label
+    has 0). For the unpooling decisions' reward.
+    """
+    rows = graded.to(predicted.dtype)
+    per = F.smooth_l1_loss(predicted, counts, reduction="none").mean((1, 2, 3))
+    return per * rows * predicted.size(0) / rows.sum().clamp_min(1)
+
+
 def masked_schedule(config: JEPAConfig, positions_seen: int) -> float:
     """
     What everything that reads the masked board counts after positions_seen training positions, as a factor on
@@ -1773,8 +1951,9 @@ class JEPALosses:
     stats: Dict[str, float]     # diagnostics for logging
     # Each term's weighted share of total, which they add up to: "mask", "next", "zpred", "inverse", "count",
     # "legal", "decode", "decode_fit", "decode_next", "decode_masked", "zlegal", "zlegal_fit", "zlegal_next",
-    # "zlegal_masked", "zthreat", "zthreat_fit", "zthreat_next", "zthreat_masked", "anticollapse_<embedding>" (masked,
-    # full, squares), "decorrelation", "rl". For measuring what each term alone does to the gradient.
+    # "zlegal_masked", "zthreat", "zthreat_fit", "zthreat_next", "zthreat_masked", "zmaterial", "zmaterial_fit",
+    # "zmaterial_next", "zmaterial_masked", "anticollapse_<embedding>" (masked, full, squares), "decorrelation", "rl".
+    # For measuring what each term alone does to the gradient.
     terms: Dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
@@ -1793,7 +1972,7 @@ class LabyrinthJEPA(nn.Module):
         self.next_predictor = NextPredictor(config)
         self.full_predictor = FullPredictor(config) \
             if (config.zpred_weight > 0 or config.decode_masked_weight > 0 or config.zlegal_masked_weight > 0
-                or config.zthreat_masked_weight > 0) else None
+                or config.zthreat_masked_weight > 0 or config.zmaterial_masked_weight > 0) else None
         self.move_predictor = MovePredictor(config) if config.inverse_weight > 0 else None
         # The head the anti-collapse terms act on (none: they act on z itself); never part of the encoder
         self.projector = _mlp([config.z_dim] + [config.projector_hidden] * (config.projector_layers - 1)
@@ -1808,7 +1987,8 @@ class LabyrinthJEPA(nn.Module):
             if config.decode_weight > 0 or config.decodes_predictions else None              # (after the two above)
         self.zlegal_head = ZLegalHead(config) \
             if config.zlegal_weight > 0 or config.zlegal_judges_predictions else None        # (and after that)
-        self.zthreat_head = ZThreatHead(config) if config.uses_threats else None             # (last of all)
+        self.zthreat_head = ZThreatHead(config) if config.uses_threats else None             # (then this one)
+        self.zmaterial_head = ZMaterialHead(config) if config.uses_material else None        # (last of all)
 
     def trainable_parameters(self) -> List[nn.Parameter]:
         return [p for n, p in self.named_parameters() if not n.startswith("target.")]
@@ -1960,9 +2140,9 @@ class LabyrinthJEPA(nn.Module):
 
         # ---- the board's own facts, from the online encoder's reading of the whole board ----
         online_fit = c.zhead_fit == "online" and (c.decodes_predictions or c.zlegal_judges_predictions
-                                                  or c.zthreat_judges_predictions)
+                                                  or c.zthreat_judges_predictions or c.zmaterial_judges_predictions)
         if (self.count_decoder is not None or self.legal_head is not None or c.decode_weight > 0 or c.zlegal_weight > 0
-                or c.zthreat_weight > 0 or online_fit):
+                or c.zthreat_weight > 0 or c.zmaterial_weight > 0 or online_fit):
             whole = ctx_full if ctx_full is not None else self.encoder(batch.full, rng=rng)
         if self.count_decoder is not None:
             counts = piece_counts(batch.full)
@@ -2113,6 +2293,44 @@ class LabyrinthJEPA(nn.Module):
                     add("zthreat_masked", c.zthreat_masked_weight * masked_scale, *judge(from_masked, now))
                     charge("masked", c.zthreat_masked_weight, from_masked)
 
+        if self.zmaterial_head is not None:
+            head = self.zmaterial_head
+            if batch.threats is None:
+                raise ValueError("the material head needs the batch's threat labels (give the loader a ThreatLabels)")
+
+            def judge(outputs, wanted) -> Tuple[torch.Tensor, Dict[str, float]]:
+                return material_scores(outputs, *wanted, with_scores)
+
+            def charge(view: str, weight: float, outputs) -> None:
+                if rl_on:
+                    charged[view].append(weight * material_row_losses(outputs, *now))
+
+            now = head.targets(batch.threats, batch.full)
+            if c.zmaterial_weight > 0:
+                own = head(whole.z)
+                add("zmaterial", c.zmaterial_weight, *judge(own, now))
+                charge("full", c.zmaterial_weight, own)
+            if c.zmaterial_judges_predictions:
+                # Among the graded rollout steps, those whose positions have labels (as for the threat head)
+                labelled = [entry for entry in graded if entry[1].threats is not None]
+                after = {id(step): head.targets(step.threats, step.graphs) for _, step, _, _ in labelled}
+                if online_fit:
+                    own = head(whole.z)
+                    add("zmaterial_fit", c.zmaterial_fit_weight, *judge(own, now))
+                    charge("full", c.zmaterial_fit_weight, own)
+                else:
+                    real = torch.cat([target_full.z] + [target_steps[k - 1] for k, _, _, _ in labelled])
+                    wanted = [now] + [after[id(step)] for _, step, _, _ in labelled]
+                    add("zmaterial_fit", 1.0, *judge(head(real), tuple(torch.cat(parts) for parts in zip(*wanted))))
+                if c.zmaterial_next_weight > 0 and labelled:
+                    add("zmaterial_next", c.zmaterial_next_weight, *over_steps(
+                        lambda step, pred: judge(held_fixed(head, pred), after[id(step)]), labelled,
+                        rows=lambda step: int((step.threats.origin != ld.THREATS_NONE).sum())))
+                if c.zmaterial_masked_weight > 0:
+                    from_masked = held_fixed(head, whole_pred)
+                    add("zmaterial_masked", c.zmaterial_masked_weight * masked_scale, *judge(from_masked, now))
+                    charge("masked", c.zmaterial_masked_weight, from_masked)
+
         # ---- anti-collapse regularization on the online encoder's embeddings ----
         anticollapse = total.new_zeros(())
         if c.anticollapse != "none":
@@ -2237,6 +2455,7 @@ def describe(config: JEPAConfig) -> Dict[str, Any]:
         "board_decoder_params": count_parameters(model.board_decoder) if model.board_decoder is not None else 0,
         "zlegal_head_params": count_parameters(model.zlegal_head) if model.zlegal_head is not None else 0,
         "zthreat_head_params": count_parameters(model.zthreat_head) if model.zthreat_head is not None else 0,
+        "zmaterial_head_params": count_parameters(model.zmaterial_head) if model.zmaterial_head is not None else 0,
         "projector_params": count_parameters(model.projector) if model.projector is not None else 0,
         "max_tokens": config.max_tokens,
         "z_dim": config.z_dim,

@@ -24,7 +24,8 @@ train(model_config, run_config) is one training run:
   * with the legal-threat head (JEPAConfig.zthreat_*), batches carry threat labels from the labels database
     reach_labeler.py fills (threat_db). Positions it does not hold, the validation positions among them, are
     searched on the spot when the compiled search is built and go ungraded when it is not. The head's own
-    curriculum (labyrinth_jepa_encoder.threat_schedule) adds a ply of play at a time;
+    curriculum (labyrinth_jepa_encoder.threat_schedule) adds a ply of play at a time. The material head
+    (JEPAConfig.zmaterial_*) is graded against the same labels, every ply from the first step;
   * non-finite losses or gradients skip the step (too many in a row stop the run);
   * a memory guard: on Windows a GPU that runs out of memory does not fail, it silently spills into
     system memory and slows down a hundredfold, so a run whose peak memory exceeds memory_budget of the
@@ -245,7 +246,8 @@ def evaluate(model: lje.LabyrinthJEPA, eval_fens: List[str], val_loader: Optiona
             sums["val_loss_next"] += float(out.next)
             for key, value in out.stats.items():       # the optional predictors' and heads' losses and scores
                 if key.startswith(("loss_zpred", "loss_inverse", "inverse_accuracy", "loss_count", "count_", "loss_legal",
-                                   "legal_", "loss_decode", "decode_", "loss_zlegal", "zlegal_", "loss_zthreat", "zthreat_")):
+                                   "legal_", "loss_decode", "decode_", "loss_zlegal", "zlegal_", "loss_zthreat", "zthreat_",
+                                   "loss_zmaterial", "zmaterial_")):
                     sums[f"val_{key}"] = sums.get(f"val_{key}", 0.0) + value
             n += 1
         metrics.update({k: v / max(1, n) for k, v in sums.items()})
@@ -254,7 +256,7 @@ def evaluate(model: lje.LabyrinthJEPA, eval_fens: List[str], val_loader: Optiona
 
 
 # The loss terms graded against the board and the rules of chess (not against the target encoder's own output)
-BOARD_TERMS = ("count", "legal", "decode", "zlegal", "zthreat")
+BOARD_TERMS = ("count", "legal", "decode", "zlegal", "zthreat", "zmaterial")
 EXAM_SEED = 20261120             # the exam's masks, moves and unpooling draws: the same for every run and seed
 
 
@@ -296,7 +298,7 @@ def exam(model: lje.LabyrinthJEPA, loader: ld.JEPALoader, device: torch.device) 
             elif name in ("mask", "next", "zpred"):
                 sums[f"exam_latent_{name}"] = sums.get(f"exam_latent_{name}", 0.0) + float(value)
         for key, value in out.stats.items():
-            if key.startswith(("count_", "legal_", "decode_", "zlegal_", "zthreat_")):
+            if key.startswith(("count_", "legal_", "decode_", "zlegal_", "zthreat_", "zmaterial_")):
                 sums[f"exam_{key}"] = sums.get(f"exam_{key}", 0.0) + value
         n += 1
     model.train(was_training)
@@ -310,8 +312,11 @@ def exam_line(metrics: Dict[str, float]) -> str:
               ((f"exam_decode{part}_exact", label) for part, label in names) if key in metrics]
     wrong = [f"{label} {metrics[key]:.0f}" for key, label in
              ((f"exam_zthreat{part}_wrong", label) for part, label in names) if key in metrics]
+    counts = [f"{label} {metrics[key]:.0f}" for key, label in
+              ((f"exam_zmaterial{part}_wrong", label) for part, label in names) if key in metrics]
     return "; ".join(([f"boards decoded exactly: {', '.join(boards)}"] if boards else [])
-                     + ([f"threat cells wrong a position per ply: {', '.join(wrong)}"] if wrong else []))
+                     + ([f"threat cells wrong a position per ply: {', '.join(wrong)}"] if wrong else [])
+                     + ([f"material counts wrong a position per ply: {', '.join(counts)}"] if counts else []))
 
 
 EVAL_SUBSET_SEED = 20261114      # one draw for every run and seed, so evaluations compare across runs
@@ -360,25 +365,29 @@ def build_probes(run: RunConfig, val_dataset: ld.PositionDataset, log: Callable[
 def threat_labels(config: lje.JEPAConfig, run: RunConfig, batch_size: int,
                   log: Callable[[str], None] = print) -> Optional[ld.ThreatLabels]:
     """
-    Where the run's batches get legal-threat labels (None: the model has no legal-threat head), and a line in
-    the log on how much of the run the labels database covers. The positions after rollout moves are labelled
+    Where the run's batches get legal-threat labels (None: the model has neither the legal-threat head nor the
+    material head, which is graded against the same labels), as deep as the deeper of the two needs, and a line
+    in the log on how much of the run the labels database covers. The positions after rollout moves are labelled
     only when something is graded on them.
     """
-    if not config.uses_threats:
+    plies = config.threat_label_plies
+    if plies < 0:
         return None
-    on_steps = config.zthreat_next_weight > 0 or (config.zthreat_judges_predictions and config.zhead_fit == "target")
-    source = ld.ThreatLabels(config.zthreat_plies, run.threat_db, compute=run.threat_compute,
+    on_steps = (config.zthreat_next_weight > 0 or config.zmaterial_next_weight > 0
+                or ((config.zthreat_judges_predictions or config.zmaterial_judges_predictions)
+                    and config.zhead_fit == "target"))
+    source = ld.ThreatLabels(plies, run.threat_db, compute=run.threat_compute,
                              rollout_steps=config.zthreat_rollout_steps if on_steps else 0,
                              branches=config.zthreat_branches, tree_labels=config.zthreat_tree_labels)
     if source.connection is None and not source.searches:
-        raise ValueError(f"the legal-threat head needs labels: there is no labels database at {run.threat_db!r} "
+        raise ValueError(f"the legal-threat and material heads need labels: there is no labels database at {run.threat_db!r} "
                          f"(reach_labeler.py makes one; --threat-db says where it is) and the compiled search "
                          f"that could work them out on the spot is {ld.pr.C_UNAVAILABLE or 'switched off'}")
     # The database follows the order of a run on the whole training split with default masks
     stored = source.stored_samples("train", run.seed) if run.max_train_positions is None else 0
     others = ("searched on the spot" if source.searches
               else f"left ungraded (the compiled search is {ld.pr.C_UNAVAILABLE or 'switched off'})")
-    log(f"legal-threat labels to {config.zthreat_plies} plies: the database holds the first {stored:,} samples of this "
+    log(f"legal-threat labels to {plies} plies: the database holds the first {stored:,} samples of this "
         f"run's order (the run takes {run.total_steps * batch_size:,}); positions it does not hold are {others}")
     return source
 
@@ -719,7 +728,7 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
         loader.set_rollout_steps(config.rollout_max_steps, None)
     else:
         loader.set_rollout_steps(len(rollout_weights), lje.rollout_target_steps(config, len(rollout_weights)))
-    threat_weights = lje.threat_schedule(config, step * batch_size) if threats is not None else None
+    threat_weights = lje.threat_schedule(config, step * batch_size) if config.uses_threats else None
     batches = iter(loader)
     skips = 0
     cache_releases = 0
@@ -781,7 +790,7 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
                 batches = iter(loader)
             log(f"[{step:>7}] rollout curriculum: now predicting {len(new_weights)} move(s) ahead")
         rollout_weights = new_weights
-        if threats is not None:
+        if config.uses_threats:
             new_weights = lje.threat_schedule(config, step * batch_size)
             if sum(w > 0 for w in new_weights) != sum(w > 0 for w in threat_weights):
                 log(f"[{step:>7}] threat curriculum: now grading plies 0 to {sum(w > 0 for w in new_weights) - 1}")
@@ -856,7 +865,8 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
                 entry["gpu_reserved_gb"] = torch.cuda.max_memory_reserved(device) / 2**30
                 entry["cache_releases"] = cache_releases
             if batch.threats is not None:              # where this batch's own positions' threat labels came from
-                entry["threat_weights"] = list(threat_weights)
+                if threat_weights is not None:
+                    entry["threat_weights"] = list(threat_weights)
                 entry["threats_stored"] = float((batch.threats.origin == ld.THREATS_STORED).float().mean())
                 entry["threats_searched"] = float((batch.threats.origin == ld.THREATS_COMPUTED).float().mean())
             record(entry)
@@ -887,6 +897,11 @@ def train(config: lje.JEPAConfig, run: RunConfig, log: Callable[[str], None] = p
                     zpred += (f"threats {label}={entry[f'loss_{name}']:.3f} (found {entry[f'{name}_found']:.0%}, "
                               f"rejected {entry[f'{name}_rejected']:.0%}{more}; {entry[f'{name}_wrong']:.0f} cells wrong "
                               f"a position per ply) ")
+            for name, label in (("zmaterial", "z"), ("zmaterial_fit", "real z"), ("zmaterial_next", "next z"),
+                                ("zmaterial_masked", "masked z")):
+                if f"loss_{name}" in entry:
+                    zpred += (f"material {label}={entry[f'loss_{name}']:.4f} (off by {entry[f'{name}_error']:.3f}; "
+                              f"{entry[f'{name}_wrong']:.0f} counts wrong a position per ply) ")
             log(f"[{step:>7}] loss={entry['loss']:.4f} mask={entry['loss_mask']:.4f} next={entry['loss_next']:.4f} "
                 f"{zpred}K={len(rollout_weights)} "
                 f"reg={entry['anticollapse']:.3f} z_std={entry['z_std']:.3f} z_cos={entry['z_mean_cosine']:.3f} "
