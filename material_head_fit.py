@@ -2,7 +2,7 @@
 How much of the material head's answers can be read from the board itself, and from a frozen z?
 
     python material_head_fit.py [name=run_folder:snapshot_step ...] [--plies 4] [--exact] [--positions 60000]
-        [--steps 4000] [--db minotaur_reach.db] [--cache labyrinth_data_cache] [--out fit.json]
+        [--steps 4000] [--seeds 4] [--db minotaur_reach.db] [--cache labyrinth_data_cache] [--out fit.json]
 
 labyrinth_jepa_encoder.ZMaterialHead is fitted alone, on inputs that stay fixed, to its answers (for every
 square and k = 1, ..., plies: how many pieces of each of the twelve kinds could legally move to the square
@@ -20,6 +20,11 @@ positions it was not fitted on. The inputs:
 
 The head reads its input the way it reads z in training (layer-normalized, nothing else), at JEPAConfig's
 sizes (zmaterial_hidden, zmaterial_dim).
+
+--seeds: every input is fitted from this many starts and the best of them (lowest loss) is the input's score;
+"loss_by_seed" keeps them all. One start is not enough: in a short fit about every other start gets stuck in a
+solution that uses few of the vectors' dimensions, with half as many counts wrong again (on one z 35.8, 20.6,
+36.4 and 20.4 wrong within 1 ply from four starts; on the one-hot board 31.3, 44.6, 24.5 and 47.3).
 
 Positions are threat_head_fit.py's: fitted on labelled positions of the training split, taken from the labels
 database in the order reach_labeler.py wrote them; scored on positions of the validation split, their labels
@@ -143,8 +148,9 @@ def table(results: Dict[str, Dict[str, float]], plies: int) -> str:
 
 def run(encoders: Dict[str, torch.nn.Module], db_path: str, cache_dir: Optional[str], plies: int, positions: int,
         test_positions: int, steps: int, device, exact: bool = False, seed: int = 0,
-        config: Optional[lje.JEPAConfig] = None, log: Log = print) -> Dict[str, Dict[str, float]]:
-    """{input name: scores} for no input at all, the two boards and every encoder's z. See the top of the file."""
+        config: Optional[lje.JEPAConfig] = None, log: Log = print, seeds: int = 1) -> Dict[str, Dict[str, float]]:
+    """{input name: scores} for no input at all, the two boards and every encoder's z, each the best of `seeds`
+    fits (from seed, seed + 1, ...). See the top of the file."""
     started = time.time()
     deep = plies - 1
     fens, labels = thf.stored_positions(db_path, deep, positions)
@@ -173,9 +179,13 @@ def run(encoders: Dict[str, torch.nn.Module], db_path: str, cache_dir: Optional[
     results = {NO_INPUT: score(lambda rows: guess.expand(len(rows), -1, -1, -1), test_labels, test_kinds, plies, exact, device)}
     line(NO_INPUT, results[NO_INPUT])
     for source, x in inputs.items():
-        results[source] = fit(x, kinds, labels, test_inputs[source], test_kinds, test_labels, plies, device, exact=exact,
-                              steps=steps, seed=seed, config=config)
+        fits = [fit(x, kinds, labels, test_inputs[source], test_kinds, test_labels, plies, device, exact=exact,
+                    steps=steps, seed=seed + i, config=config) for i in range(seeds)]
+        results[source] = {**min(fits, key=lambda scores: scores["loss"]), "loss_by_seed": [scores["loss"] for scores in fits]}
         line(source, results[source])
+        if seeds > 1:
+            log(f"    the best of {seeds} starts; counts wrong within 1 ply from each: "
+                + ", ".join(f"{scores['wrong_1']:.1f}" for scores in fits))
     return results
 
 
@@ -187,6 +197,7 @@ def main() -> None:
     parser.add_argument("--positions", type=int, default=60_000, help="positions to fit on")
     parser.add_argument("--test-positions", type=int, default=5_000, help="validation positions to score on")
     parser.add_argument("--steps", type=int, default=4_000, help="batches of 256 a head is fitted for")
+    parser.add_argument("--seeds", type=int, default=4, help="starts each input is fitted from; the best one counts")
     parser.add_argument("--db", default="minotaur_reach.db", help="the labels database")
     parser.add_argument("--cache", default=ld.DEFAULT_CACHE_DIR, help='the position cache ("": hold out database positions)')
     parser.add_argument("--online", action="store_true", help="the online encoder instead of the target encoder")
@@ -202,7 +213,7 @@ def main() -> None:
         path = os.path.join(folder, "snapshots", f"step_{int(snap):07d}.pt")
         encoders[name] = pl.load_encoder(path, device, "online" if args.online else "target")
     results = run(encoders, args.db, args.cache, args.plies, args.positions, args.test_positions, args.steps, device,
-                  exact=args.exact, seed=args.seed)
+                  exact=args.exact, seed=args.seed, seeds=args.seeds)
     print()
     print(table(results, args.plies), flush=True)
     if args.out:

@@ -83,6 +83,12 @@ def test_the_head_fits_every_input_and_is_scored_on_held_out_positions():
         table = mhf.table(results, 3)
         assert table.count("\n") == 1 + 4 and "| no input |" in table and "| one-hot board |" in table
         assert "within 3: off by" in table and "within 4" not in table
+        lines = []
+        several = mhf.run({}, db, "", 2, positions=60, test_positions=10, steps=2, device="cpu", config=tiny, seeds=3, log=lines.append)
+        for source in (ph.ONEHOT, ph.RAW):
+            losses = several[source]["loss_by_seed"]
+            assert len(losses) == 3 and len(set(losses)) == 3 and several[source]["loss"] == min(losses), "the best start counts"
+        assert sum("the best of 3 starts" in m for m in lines) == 2 and len(results[ph.ONEHOT]["loss_by_seed"]) == 1
         exact = mhf.run({}, db, "", 2, positions=60, test_positions=10, steps=2, device="cpu", exact=True, config=tiny, log=quiet)
         assert list(exact) == [mhf.NO_INPUT, ph.ONEHOT, ph.RAW] and "wrong_2" in exact[ph.RAW] and "wrong_3" not in exact[ph.RAW]
         if pr.USING_C:              # with the search at hand, scored on validation positions instead
