@@ -10,7 +10,8 @@ lets it name legal moves only. --legal-entropy-weight W (with --entropy-weight l
 unmasked but spreads the player's choice among the legal moves only. --draw-result C makes a drawn game worth
 C to both sides (a win is 1, a loss -1; -0.3333 is the 0 / 1 / 3 scoring). --think-random LO HI has the
 player take a number of steps drawn from LO..HI on every position of the games it learns from, and grades it
-on the move it names after that many; in its evaluations it halts when its state settles, as ever.
+on the move it names after that many; in its evaluations, and wherever it is loaded to play (load_player), it
+takes the middle of them, (LO + HI) // 2, on every position: it has not learned to halt.
 
 --critic trains a second network beside the player, used in training only: it reads the same vector and says how
 the player's own games from such a position have ended for the side to move (lost, drawn or won, and how many
@@ -162,6 +163,8 @@ def load_player(path: str, device) -> mn.Minotaur:
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     model = mn.Minotaur(mn.MinotaurConfig.from_dict(ckpt["config"]))
     model.load_state_dict(ckpt["model"])
+    settings = ckpt.get("run", {})                     # (a player trained at set depths is played at the middle of them)
+    model.think_fixed = mn.played_depth(settings.get("think_random_low", 0), settings.get("think_random_high", 0))
     return model.to(device)
 
 
@@ -286,6 +289,7 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
         if (run.think_random_low > 0) != (run.think_random_high > 0):
             raise ValueError("--think-random takes two numbers above 0: the fewest and the most steps")
         depths = (run.think_random_low, run.think_random_high) if run.think_random_high > 0 else None
+        model.think_fixed = mn.played_depth(run.think_random_low, run.think_random_high)      # for its evaluations
         play = mn.PlayConfig(run.group, run.max_plies, run.temperature, mask=run.mask_illegal,
                              legal_squares=run.legal_entropy_weight > 0, think_random=depths)
         parameters = sum(p.numel() for p in model.parameters())
@@ -418,7 +422,8 @@ def main() -> None:
                              "-0.3333 is the 0 / 1 / 3 scoring")
     parser.add_argument("--think-random", type=int, nargs=2, default=None, metavar=("LO", "HI"),
                         help="in the games it learns from, the player takes a number of steps drawn from LO..HI on "
-                             "every position instead of halting when its state settles, e.g. 1 16")
+                             "every position instead of halting when its state settles, e.g. 8 16; it is "
+                             "evaluated and played at the middle of them")
     parser.add_argument("--critic", action="store_true",
                         help="a second network, used in training only, judges every position by how the player's own games "
                              "from such positions ended; a move is judged by what it did to that")

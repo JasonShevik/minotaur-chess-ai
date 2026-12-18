@@ -671,6 +671,21 @@ def test_steps_drawn_at_random_are_the_steps_graded():
         h3, _ = model.think(sharp.features, sharp.think_steps)
         best = model.from_logits(h3).masked_fill(~sharp.from_allowed, float("-inf")).argmax(-1)
     assert torch.equal(best[sharp.row], sharp.choice.from_square)
+
+    # a player given a set depth takes it on every position when no steps are given; steps given still count before it;
+    # and it halts again once the depth is taken away
+    with torch.no_grad():
+        settled, took = model.think(games.features)
+        model.think_fixed = 4
+        held, given = model.think(games.features)
+        assert given.tolist() == [4] * games.features.size(0)
+        assert torch.allclose(held, model.think(games.features, torch.full_like(took, 4))[0], atol=1e-6)
+        assert torch.allclose(model.think(games.features, took)[0], settled, atol=1e-5)
+        fixed = mn.play_games(model, inputs, starts, mn.PlayConfig(group=2, max_plies=4, mask=True), torch.Generator().manual_seed(2))
+        assert not fixed.think_given and fixed.think_steps.tolist() == [4] * fixed.features.size(0)
+        model.think_fixed = None
+        assert torch.equal(model.think(games.features)[1], took)
+    assert (mn.played_depth(8, 16), mn.played_depth(1, 16), mn.played_depth(3, 3), mn.played_depth(0, 0)) == (12, 8, 3, None)
     for wrong in ((0, 3), (4, 2)):
         try:
             mn.play_games(model, inputs, starts, mn.PlayConfig(group=2, max_plies=2, think_random=wrong))
@@ -1021,6 +1036,23 @@ def test_a_run_with_a_critic_and_more_than_one_pass():
                  "snapshot_every": 0}
         went = tm.train(tm.RunConfig(**fresh), log=lines.append)
         assert went["steps"] == 3 and any("a critic that has yet to learn" in line for line in lines)
+
+        # with steps drawn at random as well: the run is evaluated, and its player loaded, at the middle of them, and stopping
+        # and carrying on still changes nothing
+        deep = {**base, "out_dir": os.path.join(folder, "deep"), "steps": 4, "think_random_low": 2, "think_random_high": 6}
+        assert tm.train(tm.RunConfig(**deep, stop_at_step=2), log=lines.append)["stopped"]
+        assert tm.train(tm.RunConfig(**deep), log=lines.append)["steps"] == 4
+        tm.train(tm.RunConfig(**{**deep, "out_dir": os.path.join(folder, "deep_whole")}), log=lambda line: None)
+        rows = [json.loads(line) for line in open(os.path.join(folder, "deep", "history.jsonl"))]
+        assert [r["think_steps"] for r in rows if r["kind"] == "eval"] == [4.0] * sum(r["kind"] == "eval" for r in rows)
+        trained = [r for r in rows if r["kind"] == "train"]
+        assert all(2 < r["think_steps"] < 6 and r["moved"] > 0 for r in trained), "the games it learns from take 2 to 6 steps"
+        player = tm.load_player(os.path.join(folder, "deep", "snapshots", "step_0000003.pt"), "cpu")
+        assert player.think_fixed == 4 and tm.load_player(os.path.join(out, "last.pt"), "cpu").think_fixed is None
+        for load in (tm.load_player, tm.load_critic):
+            a = load(os.path.join(folder, "deep", "last.pt"), "cpu").state_dict()
+            b = load(os.path.join(folder, "deep_whole", "last.pt"), "cpu").state_dict()
+            assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a), "stopping and carrying on changes nothing at set depths either"
 
 
 def test_a_run_on_a_labyrinth_encoders_z():

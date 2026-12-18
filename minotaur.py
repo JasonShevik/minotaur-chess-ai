@@ -51,7 +51,9 @@ How it learns
                                     random for each position instead of halting when its state settles, and
                                     is graded on the move it names after exactly that many. The cell cannot
                                     know which step will be asked for, so every step has to leave a state a
-                                    good move can be named from. Everywhere else it halts as before.
+                                    good move can be named from. Such a player has not learned to halt, so
+                                    everywhere else it takes a set number of steps, the middle of those it
+                                    was trained on (Minotaur.think_fixed, played_depth).
 
     A third way, with a critic (Critic, critic_advantages, policy_pass; train_minotaur.py --critic)
     A second network, used in training only, reads the same vector and says how the player's own games from
@@ -300,6 +302,15 @@ class MinotaurConfig:
         return cls(**d)
 
 
+def played_depth(fewest: int, most: int) -> Optional[int]:
+    """
+    The steps a player trained on fewest..most steps drawn at random takes when it is played or measured: the
+    middle of them (it has seen every count of them equally often and has not learned to halt). None for a
+    player trained to halt (most = 0).
+    """
+    return (fewest + most) // 2 if most > 0 else None
+
+
 @dataclass
 class Choice:
     """Moves as the player names them, one row a position: the two squares and the promotion piece (0-3)."""
@@ -323,6 +334,9 @@ class Minotaur(nn.Module):
         self.to_head = nn.Sequential(nn.Linear(c.hidden + told, c.head_hidden), nn.GELU(), nn.Linear(c.head_hidden, 64))
         self.promotion_head = nn.Sequential(nn.Linear(c.hidden + 2 * told, c.head_hidden), nn.GELU(),
                                             nn.Linear(c.head_hidden, len(PROMOTIONS)))
+        self.think_fixed: Optional[int] = None        # set from outside (not a weight, not saved): asked to think with no
+                                                      # steps given, it takes exactly this many on every position
+                                                      # instead of halting
 
     # ----- thinking -----
 
@@ -332,9 +346,12 @@ class Minotaur(nn.Module):
         Every position takes at least one step and stops once a step moves its state by less than
         think_tolerance; a stopped position keeps its state while the others go on.
         steps [N] (optional): each position takes exactly that many steps instead (0: the state before any
-        step), whatever its state does and whatever think_max says.
+        step), whatever its state does and whatever think_max says. A player with think_fixed set takes that
+        many on every position when no steps are given.
         """
         c = self.config
+        if steps is None and self.think_fixed is not None:
+            steps = torch.full((x.size(0),), self.think_fixed, dtype=torch.long, device=x.device)
         position = self.enter(self.norm(x))
         h = torch.tanh(self.start(position))
         if steps is not None:
