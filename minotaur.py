@@ -54,6 +54,14 @@ How it learns
                                     good move can be named from. Such a player has not learned to halt, so
                                     everywhere else it takes a set number of steps, the middle of those it
                                     was trained on (Minotaur.think_fixed, played_depth).
+      cell_norm (MinotaurConfig)    the cell cannot fill up. Without it, a player that learns from its own games
+                                    on z ends with most of its state's units driven to +1 or -1 (85% of them
+                                    after 4,000 steps; a player on the board 15%): the weights grow step by
+                                    step and what goes into each tanh grows with them, until the state is a
+                                    row of on / off units that a further step cannot move. With it, what the
+                                    cell reads of the position, what makes the starting state, and each of the
+                                    six sums inside the cell (NormedCell) pass a LayerNorm first, so their size
+                                    no longer depends on the size of the weights.
 
     A third way, with a critic (Critic, critic_advantages, policy_pass; train_minotaur.py --critic)
     A second network, used in training only, reads the same vector and says how the player's own games from
@@ -293,6 +301,9 @@ class MinotaurConfig:
     to_given_from: bool = True       # the square a piece goes to is chosen knowing the square it leaves
     square_dim: int = 64             # how a chosen square is told to the next choice
     head_hidden: int = 512
+    cell_norm: bool = False          # LayerNorm on what the cell reads, on what makes the starting state and on the
+                                     # sums inside the cell (NormedCell): the state cannot be driven to +1 / -1 by
+                                     # weights that grow
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -311,6 +322,54 @@ def played_depth(fewest: int, most: int) -> Optional[int]:
     return (fewest + most) // 2 if most > 0 else None
 
 
+class NormedCell(nn.Module):
+    """
+    A GRU cell in which each of the six sums (what the input sends, and what the state sends, to the reset gate,
+    the update gate and the candidate) passes a LayerNorm of its own before it is used (Ba, Kiros & Hinton 2016,
+    "Layer Normalization", their GRU). The rest is nn.GRUCell's:
+        reset = sigmoid(i_r + h_r)    keep = sigmoid(i_z + h_z)    candidate = tanh(i_n + reset * h_n)
+        new state = (1 - keep) * candidate + keep * state
+    A LayerNorm's output does not change when the weights before it are all made larger, so however the weights
+    grow, what goes into a gate or into the candidate's tanh keeps its size.
+    The input's three sums do not change while a position is thought about: read() makes them once, step() uses
+    them at every step.
+    """
+
+    def __init__(self, input_size: int, hidden_size: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.from_input = nn.Linear(input_size, 3 * hidden_size, bias=False)      # (the LayerNorms have the biases)
+        self.from_state = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
+        self.input_norms = nn.ModuleList(nn.LayerNorm(hidden_size) for _ in range(3))
+        self.state_norms = nn.ModuleList(nn.LayerNorm(hidden_size) for _ in range(3))
+
+    @property
+    def weight_ih(self) -> torch.Tensor:          # under nn.GRUCell's names, for the tools that measure the weights
+        return self.from_input.weight
+
+    @property
+    def weight_hh(self) -> torch.Tensor:
+        return self.from_state.weight
+
+    def read(self, x: torch.Tensor) -> torch.Tensor:
+        """x [N, input] -> what the input sends to the reset gate, the update gate and the candidate [N, 3 * hidden]."""
+        return torch.cat([norm(part) for norm, part in zip(self.input_norms, self.from_input(x).chunk(3, dim=-1))], dim=-1)
+
+    def parts(self, read: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """-> the reset gate, the update gate (1: keep the state) and what goes into the candidate's tanh."""
+        i_r, i_z, i_n = read.chunk(3, dim=-1)
+        h_r, h_z, h_n = (norm(part) for norm, part in zip(self.state_norms, self.from_state(h).chunk(3, dim=-1)))
+        reset = torch.sigmoid(i_r + h_r)
+        return reset, torch.sigmoid(i_z + h_z), i_n + reset * h_n
+
+    def step(self, read: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        _, keep, into = self.parts(read, h)
+        return (1 - keep) * torch.tanh(into) + keep * h
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        return self.step(self.read(x), h)
+
+
 @dataclass
 class Choice:
     """Moves as the player names them, one row a position: the two squares and the promotion piece (0-3)."""
@@ -326,7 +385,12 @@ class Minotaur(nn.Module):
         self.norm = nn.LayerNorm(c.input_dim)
         self.enter = nn.Sequential(nn.Linear(c.input_dim, c.hidden), nn.GELU())     # the position, as the cell reads it at every step
         self.start = nn.Linear(c.hidden, c.hidden)                                    # the state before the first step
-        self.cell = nn.GRUCell(c.hidden, c.hidden)
+        if c.cell_norm:
+            self.cell = NormedCell(c.hidden, c.hidden)
+            self.enter_norm, self.start_norm = nn.LayerNorm(c.hidden), nn.LayerNorm(c.hidden)
+        else:
+            self.cell = nn.GRUCell(c.hidden, c.hidden)
+            self.enter_norm = self.start_norm = None
         told = c.square_dim if c.to_given_from else 0
         self.from_head = nn.Linear(c.hidden, 64)
         self.from_name = nn.Embedding(64, c.square_dim) if c.to_given_from else None
@@ -340,6 +404,39 @@ class Minotaur(nn.Module):
 
     # ----- thinking -----
 
+    def entering(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        x [N, input_dim] -> what the cell reads of the position at every step, and what goes into the tanh that
+        makes the state before the first step. With begin() and refine(), the only way into the cell: the same
+        for a player with cell_norm and one without.
+        """
+        position = self.enter(self.norm(x))
+        if self.config.cell_norm:
+            position = self.enter_norm(position)
+            return self.cell.read(position), self.start_norm(self.start(position))
+        return position, self.start(position)
+
+    def begin(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """x [N, input_dim] -> what the cell reads of the position at every step, and the state before the first step."""
+        read, before = self.entering(x)
+        return read, torch.tanh(before)
+
+    def refine(self, read: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """One step: the state h, refined on the position as begin() read it."""
+        return self.cell.step(read, h) if self.config.cell_norm else self.cell(read, h)
+
+    def cell_parts(self, read: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Inside one step from h: the reset gate, the update gate (1: keep the state) and what goes into the
+        candidate's tanh. For the tools that look at how full the cell is; refine() is the step itself.
+        """
+        if self.config.cell_norm:
+            return self.cell.parts(read, h)
+        i_r, i_z, i_n = F.linear(read, self.cell.weight_ih, self.cell.bias_ih).chunk(3, dim=-1)
+        h_r, h_z, h_n = F.linear(h, self.cell.weight_hh, self.cell.bias_hh).chunk(3, dim=-1)
+        reset = torch.sigmoid(i_r + h_r)
+        return reset, torch.sigmoid(i_z + h_z), i_n + reset * h_n
+
     def think(self, x: torch.Tensor, steps: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         x [N, input_dim] -> the refined hidden states [N, hidden] and how many steps each position took.
@@ -352,23 +449,22 @@ class Minotaur(nn.Module):
         c = self.config
         if steps is None and self.think_fixed is not None:
             steps = torch.full((x.size(0),), self.think_fixed, dtype=torch.long, device=x.device)
-        position = self.enter(self.norm(x))
-        h = torch.tanh(self.start(position))
+        position, h = self.begin(x)
         if steps is not None:
             steps = steps.to(device=x.device, dtype=torch.long)
             few = x.size(0) <= 512          # (a game's batch: picking out the positions with steps left costs more than it saves)
             for taken in range(int(steps.max()) if steps.numel() else 0):
                 going = steps > taken
                 if few or bool(going.all()):
-                    h = torch.where(going[:, None], self.cell(position, h), h)
+                    h = torch.where(going[:, None], self.refine(position, h), h)
                 else:                       # a batch to learn from: only the positions with steps left are worked on
                     rows = going.nonzero().squeeze(1)
-                    h = h.index_copy(0, rows, self.cell(position[rows], h[rows]))
+                    h = h.index_copy(0, rows, self.refine(position[rows], h[rows]))
             return h, steps
         steps = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
         going = torch.ones(x.size(0), dtype=torch.bool, device=x.device)
         for _ in range(c.think_max):
-            refined = self.cell(position, h)
+            refined = self.refine(position, h)
             moved = (refined - h).detach().pow(2).mean(-1).sqrt()
             h = torch.where(going[:, None], refined, h)
             steps = steps + going

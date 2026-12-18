@@ -11,7 +11,10 @@ unmasked but spreads the player's choice among the legal moves only. --draw-resu
 C to both sides (a win is 1, a loss -1; -0.3333 is the 0 / 1 / 3 scoring). --think-random LO HI has the
 player take a number of steps drawn from LO..HI on every position of the games it learns from, and grades it
 on the move it names after that many; in its evaluations, and wherever it is loaded to play (load_player), it
-takes the middle of them, (LO + HI) // 2, on every position: it has not learned to halt.
+takes the middle of them, (LO + HI) // 2, on every position: it has not learned to halt. --cell-norm builds
+the player with a cell that cannot fill up (minotaur.py: cell_norm, NormedCell): a LayerNorm on what the cell
+reads of the position, on what makes its starting state and on each sum inside it, so that weights growing over
+a long run cannot drive the state's units to +1 / -1.
 
 --critic trains a second network beside the player, used in training only: it reads the same vector and says how
 the player's own games from such a position have ended for the side to move (lost, drawn or won, and how many
@@ -116,6 +119,7 @@ class RunConfig:
     think_max: int = 16
     think_tolerance: float = 0.02
     to_given_from: bool = True
+    cell_norm: bool = False          # the player's cell cannot fill up (MinotaurConfig.cell_norm)
     seed: int = 0
     log_every: int = 50
     eval_every: int = 1000
@@ -230,7 +234,8 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
     torch.manual_seed(run.seed)
     inputs = make_inputs(run, device)
     try:
-        config = mn.MinotaurConfig(inputs.dim, run.hidden, run.think_max, run.think_tolerance, run.to_given_from)
+        config = mn.MinotaurConfig(inputs.dim, run.hidden, run.think_max, run.think_tolerance, run.to_given_from,
+                                   cell_norm=run.cell_norm)
         model = mn.Minotaur(config).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=run.lr, weight_decay=run.weight_decay)
         generator = torch.Generator(device=device).manual_seed(run.seed)
@@ -256,7 +261,7 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
             log(f"carrying on from step {step} ({games_played:,} games played)")
         elif run.start_from:
             ckpt = torch.load(run.start_from, map_location="cpu", weights_only=False)
-            if ckpt["config"] != config.to_dict():
+            if mn.MinotaurConfig.from_dict(ckpt["config"]).to_dict() != config.to_dict():    # (an older player's says nothing of what came later)
                 raise ValueError(f"{run.start_from} holds a player of another make: {ckpt['config']} against {config.to_dict()}")
             model.load_state_dict(ckpt["model"])
             if "optimizer" in ckpt:                                # (a snapshot holds the player alone)
@@ -301,6 +306,8 @@ def train(run: RunConfig, log: Callable[[str], None] = print, stop: Optional[Cal
                 f"lambda {run.gae_lambda:g}" + (" (a baseline only)" if run.gae_lambda == 1.0 else ""))
         if run.passes > 1:
             log(f"each batch of games is learned from {run.passes} times (clip {run.clip:g})")
+        if run.cell_norm:
+            log("its cell cannot fill up: a LayerNorm on what it reads of the position, on its starting state and on the sums inside it")
 
         def record(entry: Dict[str, Any]) -> None:
             with open(history_path, "a") as f:
@@ -452,6 +459,8 @@ def main() -> None:
     parser.add_argument("--think-tolerance", type=float, default=RunConfig.think_tolerance)
     parser.add_argument("--separate-squares", action="store_false", dest="to_given_from",
                         help="choose the square a piece goes to without knowing the square it leaves")
+    parser.add_argument("--cell-norm", action="store_true",
+                        help="a cell that cannot fill up: LayerNorm on what it reads, on its starting state and on the sums inside it")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=RunConfig.log_every)
     parser.add_argument("--eval-every", type=int, default=RunConfig.eval_every)

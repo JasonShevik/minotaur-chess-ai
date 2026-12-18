@@ -1098,6 +1098,140 @@ def test_a_run_on_a_labyrinth_encoders_z():
             pass
 
 
+def test_a_cell_that_cannot_fill_up():
+    torch.manual_seed(0)
+    x = mn.BoardInput("cpu")(random_boards(24, seed=7))
+    kinds = dict(hidden=64, think_max=12, think_tolerance=0.02, head_hidden=32)
+    # the switch is off unless asked for, and a player without it is built weight for weight as it always was
+    torch.manual_seed(3)
+    plain = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, **kinds))
+    older = {k: v for k, v in plain.config.to_dict().items() if k != "cell_norm"}        # a settings dict from before the switch
+    assert plain.config.cell_norm is False and mn.MinotaurConfig.from_dict(older) == plain.config
+    torch.manual_seed(3)
+    again = mn.Minotaur(mn.MinotaurConfig.from_dict(older))
+    assert list(plain.state_dict()) == list(again.state_dict()) and isinstance(plain.cell, torch.nn.GRUCell)
+    assert all(torch.equal(a, b) for a, b in zip(plain.state_dict().values(), again.state_dict().values()))
+    assert plain.enter_norm is None and plain.start_norm is None and not any("norm" in k and k not in ("norm.weight", "norm.bias") for k in plain.state_dict())
+
+    torch.manual_seed(3)
+    model = mn.Minotaur(mn.MinotaurConfig(mn.BOARD_DIM, cell_norm=True, **kinds))
+    assert isinstance(model.cell, mn.NormedCell) and model.cell.weight_ih.shape == (192, 64) and model.cell.weight_hh.shape == (192, 64)
+    h, steps = model.think(x)
+    assert h.shape == (24, 64) and steps.min() >= 1 and steps.max() <= 12 and float(h.detach().abs().max()) <= 1.0
+    for i in (0, 5, 23):                                    # alone or in a batch: the same state after the same steps
+        alone, took = model.think(x[i:i + 1])
+        assert int(took) == int(steps[i]) and torch.allclose(alone[0], h[i], atol=1e-5)
+    with torch.no_grad():
+        # steps set from outside are begin() and that many refine()s; the cell called whole is the same step
+        counts = torch.tensor([0, 1, 2, 5, 20, 3] * 4)
+        forced, given = model.think(x, counts)
+        read, first = model.begin(x)
+        assert torch.equal(given, counts) and read.shape == (24, 192)
+        for i in range(6):
+            state = first[i:i + 1]
+            for _ in range(int(counts[i])):
+                state = model.refine(read[i:i + 1], state)
+            assert torch.allclose(forced[i], state[0], atol=1e-5), "each position on its own count"
+        position = model.enter_norm(model.enter(model.norm(x)))
+        assert torch.allclose(model.cell(position, first), model.refine(read, first), atol=1e-6)
+        assert torch.allclose(first, torch.tanh(model.start_norm(model.start(position))), atol=1e-6)
+        # what the tools look at inside a step is the step, for both kinds of cell
+        for player in (model, plain):
+            read, state = player.begin(x)
+            before = player.entering(x)[1]
+            reset, keep, into = player.cell_parts(read, state)
+            assert torch.allclose(torch.tanh(before), state) and float(reset.min()) >= 0 and float(keep.max()) <= 1
+            assert torch.allclose((1 - keep) * torch.tanh(into) + keep * state, player.refine(read, state), atol=1e-5)
+        many = torch.randn(600, mn.BOARD_DIM)                   # a large batch works only on the positions with steps left
+        counts = torch.randint(0, 9, (600,), generator=torch.Generator().manual_seed(1))
+        whole = model.think(many, counts)[0]
+        assert torch.allclose(whole[:300], model.think(many[:300], counts[:300])[0], atol=1e-5)
+    # the refined state carries gradient back to every part that made it, the norms too
+    model.think(x)[0].sum().backward()
+    made = list(model.cell.parameters()) + list(model.enter.parameters()) + list(model.start.parameters()) + \
+        list(model.enter_norm.parameters()) + list(model.start_norm.parameters())
+    assert len(list(model.cell.parameters())) == 14 and all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in made)
+    assert all(p.grad.abs().sum() > 0 for p in list(model.cell.parameters()) + list(model.enter.parameters()))
+    model.zero_grad()
+
+    # WEIGHTS THAT GROW. The same growth in both players: every weight before the cell's tanhs twenty times as large
+    def grown(player: mn.Minotaur) -> mn.Minotaur:
+        big = mn.Minotaur(player.config)
+        big.load_state_dict(player.state_dict())
+        with torch.no_grad():
+            for name, value in big.named_parameters():
+                if name.split(".")[0] in ("enter", "start") or name in ("cell.weight_ih", "cell.weight_hh", "cell.bias_ih", "cell.bias_hh",
+                                                                         "cell.from_input.weight", "cell.from_state.weight"):
+                    value.mul_(20.0)
+        return big
+
+    def full(player: mn.Minotaur) -> float:
+        with torch.no_grad():
+            return float((player.think(x, torch.full((24,), 8))[0].abs() > 0.95).float().mean())
+
+    assert full(plain) < 0.05 and full(grown(plain)) > 0.6, "a plain cell is filled by weights that grow"
+    before, after = full(model), full(grown(model))
+    assert before < 0.25 and after < 0.25 and abs(after - before) < 0.1, f"a normed cell is not ({before:.3f} -> {after:.3f})"
+    with torch.no_grad():                                   # larger weights inside the cell and before the starting state change nothing at all
+        scaled = mn.Minotaur(model.config)
+        scaled.load_state_dict(model.state_dict())
+        for value in (scaled.cell.from_input.weight, scaled.cell.from_state.weight, scaled.start.weight, scaled.start.bias):
+            value.mul_(20.0)
+        counts = torch.full((24,), 5)
+        assert torch.allclose(scaled.think(x, counts)[0], model.think(x, counts)[0], atol=1e-4)
+        read, state = model.begin(x)
+        assert float(model.cell_parts(read, state)[2].pow(2).mean().sqrt()) < 2.0 and float(model.entering(x)[1].pow(2).mean().sqrt()) < 1.01
+
+    # it plays and learns as any player does, and a run with it is kept, loaded and carried on as any run is
+    with tempfile.TemporaryDirectory() as folder:
+        cache = make_cache(folder)
+        out = os.path.join(folder, "run")
+        lines: List[str] = []
+        base = dict(out_dir=out, cache_dir=cache, positions=6, group=4, max_plies=8, hidden=32, think_max=6, steps=4, log_every=2,
+                    eval_every=2, eval_positions=20, eval_games=6, checkpoint_every=2, snapshot_every=2, device="cpu", mask_illegal=True,
+                    critic=True, critic_hidden=24, passes=3, cell_norm=True)
+        first = tm.train(tm.RunConfig(**base, stop_at_step=2), log=lines.append)
+        assert first["steps"] == 2 and first["stopped"] and any("its cell cannot fill up" in line for line in lines)
+        for path in (os.path.join(out, "last.pt"), os.path.join(out, "snapshots", "step_0000002.pt")):
+            player = tm.load_player(path, "cpu")
+            assert player.config.cell_norm and isinstance(player.cell, mn.NormedCell) and player.think_fixed is None
+            assert player.think(x[:4])[0].shape == (4, 32)
+        assert json.load(open(os.path.join(out, "run_config.json")))["config"]["cell_norm"] is True
+        tm.train(tm.RunConfig(**base), log=lines.append)
+        tm.train(tm.RunConfig(**{**base, "out_dir": os.path.join(folder, "whole")}), log=lambda line: None)
+        a = tm.load_player(os.path.join(out, "last.pt"), "cpu").state_dict()
+        b = tm.load_player(os.path.join(folder, "whole", "last.pt"), "cpu").state_dict()
+        assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a), "stopping and carrying on changes nothing"
+        moved = tm.load_player(os.path.join(out, "snapshots", "step_0000002.pt"), "cpu").state_dict()
+        assert any(not torch.equal(a[k], moved[k]) for k in a if k.startswith("cell.")), "the cell learns"
+        # the same settings without the switch are another run, and a player of the other make cannot be started from
+        try:
+            tm.train(tm.RunConfig(**{**base, "cell_norm": False, "steps": 6}), log=lines.append)
+            raise AssertionError("carried on a run with a cell of the other kind")
+        except ValueError as error:
+            assert "cell_norm" in str(error)
+        try:
+            tm.train(tm.RunConfig(**{**base, "cell_norm": False, "steps": 6, "out_dir": os.path.join(folder, "other"),
+                                     "start_from": os.path.join(out, "last.pt")}), log=lines.append)
+            raise AssertionError("started a plain player from a normed one")
+        except ValueError as error:
+            assert "another make" in str(error)
+        # a run from before the switch (its checkpoint's settings do not name it) is started from and carried on as before
+        plain_base = {**base, "cell_norm": False, "out_dir": os.path.join(folder, "plain")}
+        del lines[:]
+        tm.train(tm.RunConfig(**{**plain_base, "stop_at_step": 2}), log=lines.append)
+        assert not any("its cell cannot fill up" in line for line in lines)
+        last = os.path.join(folder, "plain", "last.pt")
+        ckpt = torch.load(last, map_location="cpu", weights_only=False)
+        del ckpt["config"]["cell_norm"], ckpt["run"]["cell_norm"]
+        torch.save(ckpt, last)
+        assert tm.load_player(last, "cpu").config.cell_norm is False
+        onward = tm.train(tm.RunConfig(**plain_base), log=lines.append)
+        assert onward["steps"] == 4 and not onward["stopped"]
+        started = tm.train(tm.RunConfig(**{**plain_base, "out_dir": os.path.join(folder, "from_plain"), "start_from": last, "steps": 6}), log=lines.append)
+        assert started["steps"] == 6
+
+
 # ##### ##### ##### ##### #####
 #   Runner
 
